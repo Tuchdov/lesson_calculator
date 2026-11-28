@@ -146,21 +146,91 @@ export function normalizeStudentName(name) {
   return own.slice(0, 2).join(' ') || name
 }
 
+// A month later than any calendar month, so a lookup without a month sees the
+// merges that are still open.
+const LATEST_MONTH = '9999-12'
+
+/**
+ * One saved merge entry as its list of month ranges. Each range bills the
+ * name as `into` from month `from` (inclusive, none = always) until month
+ * `until` (exclusive, none = still open). A plain string (saved before merges
+ * had months) is one range with no bounds.
+ * @param {string|{into: string, from?: string, until?: string}|Array<{into: string, from?: string, until?: string}>} [entry]
+ *   One saved merge entry.
+ * @returns {Array<{into: string, from?: string, until?: string}>} Its ranges.
+ */
+function mergeRanges(entry) {
+  if (typeof entry === 'string') return entry ? [{ into: entry }] : []
+  const list = Array.isArray(entry) ? entry : entry ? [entry] : []
+  return list.filter(r => r?.into)
+}
+
+/**
+ * Whether a merge range applies in a month.
+ * @param {{from?: string, until?: string}} range One merge range.
+ * @param {string} monthStr Month key, "YYYY-MM".
+ * @returns {boolean} True when `monthStr` is inside the range.
+ */
+function rangeCovers(range, monthStr) {
+  return (!range.from || range.from <= monthStr) && (!range.until || monthStr < range.until)
+}
+
+/**
+ * Ends every range of one name that is open in `month`, so it stops applying
+ * from that month; a range starting that month is dropped. Ranges before and
+ * after the month are kept.
+ * @param {Array<{into: string, from?: string, until?: string}>} ranges One name's ranges.
+ * @param {string} month Month key, "YYYY-MM".
+ * @returns {Array<{into: string, from?: string, until?: string}>} The ranges ended at `month`.
+ */
+function endRangesAt(ranges, month) {
+  return ranges.flatMap(r => {
+    if (!rangeCovers(r, month)) return [r]
+    return r.from && r.from >= month ? [] : [{ ...r, until: month }]
+  })
+}
+
+/**
+ * Stores one name's ranges in the merges, oldest first; a name with no ranges
+ * left is removed.
+ * @param {Record<string, unknown>} merges The saved merges.
+ * @param {string} name The merged name.
+ * @param {Array<{into: string, from?: string, until?: string}>} ranges Its new ranges.
+ * @returns {Record<string, unknown>} The new merges.
+ */
+function withRanges(merges, name, ranges) {
+  const next = { ...merges }
+  if (ranges.length) next[name] = [...ranges].sort((a, b) => (a.from ?? '').localeCompare(b.from ?? ''))
+  else delete next[name]
+  return next
+}
+
+/**
+ * The student a saved merge entry points to in a month.
+ * @param {unknown} [entry] One saved merge entry (see mergeRanges).
+ * @param {string} [monthStr] Month key, "YYYY-MM"; omitted, the open merge applies.
+ * @returns {string|null} The name it joins, or null when it doesn't apply.
+ */
+function mergeTargetIn(entry, monthStr = LATEST_MONTH) {
+  return mergeRanges(entry).find(r => rangeCovers(r, monthStr))?.into ?? null
+}
+
 /**
  * The name a calendar name bills under once the teacher's merges (Settings
- * `student_merges`, merged name -> name it joins) are followed, e.g. "דני"
- * merged into "דניאל כהן". Looked up as written and normalized; a loop stops
- * at the first repeat.
+ * `student_merges`, merged name -> its month ranges) for the month are
+ * followed, e.g. "דני" merged into "דניאל כהן". Looked up as written and
+ * normalized; a loop stops at the first repeat.
  * @param {string} name A parsed student name.
- * @param {Record<string, string>} [merges] The saved merges.
+ * @param {Record<string, unknown>} [merges] The saved merges (see mergeRanges).
+ * @param {string} [monthStr] Month key, "YYYY-MM"; omitted, the open merges apply.
  * @returns {string} The name to bill under; `name` itself when it isn't merged.
  */
-export function mergedStudentName(name, merges = {}) {
+export function mergedStudentName(name, merges = {}, monthStr) {
   const seen = new Set()
   let current = name
   while (!seen.has(current)) {
     seen.add(current)
-    const next = merges?.[current] ?? merges?.[normalizeStudentName(current)]
+    const next = mergeTargetIn(merges?.[current], monthStr) ?? mergeTargetIn(merges?.[normalizeStudentName(current)], monthStr)
     if (!next) break
     current = next
   }
@@ -168,36 +238,62 @@ export function mergedStudentName(name, merges = {}) {
 }
 
 /**
- * Merges one student into another from now on. Both are stored by their
- * calendar name (normalizeStudentName), so the target still finds its saved
- * prices and details. Names already merged into `from` move to `into`, so
- * nothing chains through a name that no longer has its own row.
- * @param {Record<string, string>} merges The saved merges.
+ * Merges one student into another from `month` on; earlier months keep both
+ * rows. Both are stored by their calendar name (normalizeStudentName), so the
+ * target still finds its saved prices and details. Names already merged into
+ * `from` keep pointing at it and follow it to `into` from `month` on. The new
+ * merge stops at the first later month either student already has a merge of
+ * its own, so months decided later keep billing as they did and the two
+ * never point at each other.
+ * @param {Record<string, unknown>} merges The saved merges (see mergeRanges).
  * @param {string} from The student (row key) to merge away.
  * @param {string} into The student (row key) that bills from now on.
- * @returns {Record<string, string>} The new merges; unchanged when both are the same student.
+ * @param {string} month Month key, "YYYY-MM", the merge takes effect.
+ * @returns {Record<string, unknown>} The new merges; unchanged when both are
+ *   the same student that month.
  */
-export function addStudentMerge(merges = {}, from, into) {
+export function addStudentMerge(merges = {}, from, into, month) {
   const source = normalizeStudentName(from)
-  const target = mergedStudentName(normalizeStudentName(into), merges)
+  const target = mergedStudentName(normalizeStudentName(into), merges, month)
   if (source === target) return merges
-  const next = {}
-  for (const [name, joined] of Object.entries(merges ?? {})) {
-    if (name !== target) next[name] = joined === source ? target : joined
-  }
-  next[source] = target
-  return next
+  const sourceRanges = mergeRanges(merges?.[source])
+  const until = [...sourceRanges, ...mergeRanges(merges?.[target])]
+    .map(r => r.from).filter(f => f && f > month).sort()[0]
+  const added = { into: target, from: month, ...(until ? { until } : {}) }
+  return withRanges(merges ?? {}, source, [...endRangesAt(sourceRanges, month), added])
 }
 
 /**
- * Undoes a merge: the name gets its own row again at the next calculation.
- * @param {Record<string, string>} merges The saved merges.
- * @param {string} name The merged name to separate.
- * @returns {Record<string, string>} The merges without `name`.
+ * Undoes a merge from `month` on: the name gets its own row again in that
+ * month and later ones, while earlier months keep billing it merged. A merge
+ * already set for a later month is kept.
+ * @param {Record<string, unknown>} merges The saved merges (see mergeRanges).
+ * @param {string} name The merged calendar name to separate.
+ * @param {string} month Month key, "YYYY-MM", the name bills on its own from.
+ * @returns {Record<string, unknown>} The new merges.
  */
-export function removeStudentMerge(merges = {}, name) {
+export function removeStudentMerge(merges = {}, name, month) {
+  const key = merges?.[name] !== undefined ? name : normalizeStudentName(name)
+  if (merges?.[key] === undefined) return merges
+  return withRanges(merges, key, endRangesAt(mergeRanges(merges[key]), month))
+}
+
+/**
+ * Gives merges saved before they had months (plain strings, which applied to
+ * every month) a start month, so they stop changing months billed before it.
+ * @param {Record<string, unknown>} merges The saved merges.
+ * @param {string} month Month key, "YYYY-MM", the old merges start from.
+ * @returns {Record<string, unknown>} The merges with dated ranges; the same
+ *   object when nothing needed converting.
+ */
+export function datedStudentMerges(merges, month) {
+  const legacy = Object.entries(merges ?? {}).filter(([, entry]) => typeof entry === 'string')
+  if (!legacy.length) return merges
   const next = { ...merges }
-  delete next[name]
+  for (const [name, into] of legacy) {
+    if (into) next[name] = [{ into, from: month }]
+    else delete next[name]
+  }
   return next
 }
 
@@ -529,7 +625,7 @@ export function calculatePayments(events, config, monthStr) {
     const startRaw = event?.start?.dateTime
     if (!calendarName || !startRaw) continue
     // A name the teacher merged into another student bills as that student.
-    const parsed = mergedStudentName(calendarName, merges)
+    const parsed = mergedStudentName(calendarName, merges, monthStr)
     const student = canonicalStudent(parsed)
     if (parsed !== calendarName) {
       if (!mergedNames[student]) mergedNames[student] = new Set()

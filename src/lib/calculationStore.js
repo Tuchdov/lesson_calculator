@@ -6,6 +6,11 @@ import { sha256Hex } from './userSettings.js'
 // applied on top when it comes back.
 const CALCULATION_KEY_PREFIX = 'vocalCalc:calculation:'
 
+// The latest save started per account. Hashing the key is async, so an older
+// save can finish its digest after a newer one; it then skips its write
+// instead of overwriting the newer table.
+const latestSave = new Map()
+
 /**
  * Load the account's last calculation.
  * @param {string} email The signed-in user's email, hashed into the storage key.
@@ -33,6 +38,10 @@ export async function loadCalculation(email, storage = globalThis.localStorage) 
  * @returns {Promise<void>}
  */
 export async function saveCalculation(email, { rows, summary, calculatedWith }, storage = globalThis.localStorage) {
+  const token = {}
+  latestSave.set(email, token)
   const key = CALCULATION_KEY_PREFIX + await sha256Hex(email)
+  if (latestSave.get(email) !== token) return
+  latestSave.delete(email)
   storage.setItem(key, JSON.stringify({ rows, summary, calculatedWith: calculatedWith ?? null }))
 }

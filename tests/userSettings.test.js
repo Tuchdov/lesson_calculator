@@ -25,7 +25,7 @@ Deno.test('saveUserSettings + loadUserSettings: round-trip persists data', async
     cancelled_keywords: ['בוטל', 'מבוטל', 'cancelled'],
     lesson_keywords: ['פיתוח קול', 'כתיבה והלחנה'],
     makeup_phrases: ['השלמה'],
-    student_merges: { Dani: 'Daniel Cohen' },
+    student_merges: { Dani: [{ into: 'Daniel Cohen', from: '2026-03' }] },
   }
   await saveUserSettings('user@example.com', data, stub)
   const loaded = await loadUserSettings('user@example.com', stub)
@@ -116,4 +116,15 @@ Deno.test('loadUserSettings: preserves an intentionally emptied list, distinct f
   const loaded = await loadUserSettings('user@example.com', stub)
   assertEquals(loaded.paid_cancellation_phrases, [])
   assertEquals(loaded.cancelled_keywords, [])
+})
+
+// Value: protects=a merge saved before merges had months stops rejoining months billed before it, and keeps one start month across loads; fails_when=undated merges load as-is (applying to every month) or get re-dated on every load; why_new=merges now record months; seam=storage stub
+Deno.test('loadUserSettings: dates merges saved without a month and saves them back', async () => {
+  const stub = makeStub()
+  const key = 'vocalCalc:settings:' + await sha256Hex('user@example.com')
+  stub.setItem(key, JSON.stringify({ student_merges: { Dani: 'Daniel Cohen' } }))
+  const loaded = await loadUserSettings('user@example.com', stub, '2026-11')
+  assertEquals(loaded.student_merges, { Dani: [{ into: 'Daniel Cohen', from: '2026-11' }] })
+  const reloaded = await loadUserSettings('user@example.com', stub, '2027-02')
+  assertEquals(reloaded.student_merges, { Dani: [{ into: 'Daniel Cohen', from: '2026-11' }] })
 })

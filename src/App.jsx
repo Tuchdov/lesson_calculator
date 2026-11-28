@@ -196,27 +196,31 @@ export default function App() {
   }, [userEmail, restoreCalculation])
 
   /**
-   * Bills `from` as `into` from now on and recalculates the month, so the
-   * table shows them as one student straight away.
+   * Bills `from` as `into` from the calculated month on and recalculates it,
+   * so the table shows them as one student straight away. Earlier months keep
+   * both rows.
    * @param {string} from The row key of the student merged away.
    * @param {string} into The row key of the student that bills.
    * @returns {Promise<void>}
    */
   const handleMergeStudents = async (from, into) => {
-    const student_merges = addStudentMerge(settings.student_merges, from, into)
+    const mergeMonth = calcSummary?.month ?? month
+    const student_merges = addStudentMerge(settings.student_merges, from, into, mergeMonth)
     await saveSettings({ ...settings, student_merges })
-    await calendar.calculate(calcSummary?.month ?? month, { ...calcConfig, student_merges })
+    await calendar.calculate(mergeMonth, { ...calcConfig, student_merges })
   }
 
   /**
-   * Gives a merged calendar name its own row again and recalculates the month.
+   * Gives a merged calendar name its own row again from the calculated month
+   * on and recalculates it. Earlier months stay merged.
    * @param {string} name The merged calendar name.
    * @returns {Promise<void>}
    */
   const handleUnmergeStudent = async (name) => {
-    const student_merges = removeStudentMerge(settings.student_merges, name)
+    const unmergeMonth = calcSummary?.month ?? month
+    const student_merges = removeStudentMerge(settings.student_merges, name, unmergeMonth)
     await saveSettings({ ...settings, student_merges })
-    await calendar.calculate(calcSummary?.month ?? month, { ...calcConfig, student_merges })
+    await calendar.calculate(unmergeMonth, { ...calcConfig, student_merges })
   }
   // Every spelling a row answers to, so an imported price under the plain
   // calendar name (no notes or ages) isn't reported as unmatched.

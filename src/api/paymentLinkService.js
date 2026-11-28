@@ -124,7 +124,7 @@ function validNumberOfLessons(value) {
  * payRedirect.js) so WhatsApp's preview shows the invoice text; without them it
  * is the raw Grow link.
  * @param {object} request The invoice fields plus server config (see above).
- * @returns {Promise<string>} The link to send.
+ * @returns {Promise<{link: string}>} An object whose `link` is the link to send.
  */
 export async function createPaymentLink({
   accessToken,

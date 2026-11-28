@@ -29,3 +29,33 @@ Deno.test('loadCalculation: unreadable or malformed data loads as nothing', asyn
   stub.setItem(key, JSON.stringify({ rows: 'x', summary: {} }))
   assertEquals(await loadCalculation('a@example.com', stub), null)
 })
+
+// Value: protects=the last table calculated is the one restored, even when saves overlap; fails_when=an older save's digest finishes last and overwrites the newer table; why_new=App starts a save on every change without waiting; seam=crypto.subtle.digest gated so the older save's hash finishes last
+Deno.test('saveCalculation: overlapping saves for an account keep the newest', async () => {
+  const stub = makeStub()
+  const newer = { ...calculation, summary: { ...calculation.summary, month: '2026-04' } }
+  const otherAccount = { ...calculation, summary: { ...calculation.summary, month: '2026-05' } }
+  const realDigest = crypto.subtle.digest
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let calls = 0
+  Object.defineProperty(crypto.subtle, 'digest', {
+    configurable: true,
+    value: async (...args) => {
+      if (calls++ === 0) await gate
+      return realDigest.apply(crypto.subtle, args)
+    },
+  })
+  try {
+    const older = saveCalculation('a@example.com', calculation, stub)
+    await saveCalculation('b@example.com', otherAccount, stub)
+    await saveCalculation('a@example.com', newer, stub)
+    release()
+    await older
+  } finally {
+    delete crypto.subtle.digest
+  }
+  assertEquals(crypto.subtle.digest, realDigest)
+  assertEquals(await loadCalculation('a@example.com', stub), newer)
+  assertEquals(await loadCalculation('b@example.com', stub), otherAccount)
+})
