@@ -3,6 +3,15 @@ import { billingRequest } from '../lib/billingClient.js'
 import { loadLegacyPaymentLinks, loadPaymentLinks } from '../lib/payments.js'
 import { toAgorot } from '../lib/billing.js'
 
+/**
+ * The billing ledger for the signed-in account and month. Imports the
+ * browser's older saved links once per account before the first read, refreshes
+ * on focus, and ignores answers for an earlier account or month.
+ * @param {Function} getAccessToken Supplies a valid Google access token.
+ * @param {string} owner The signed-in account.
+ * @param {string} month Month key.
+ * @returns {object} data, loading, error, refresh and action(name, input).
+ */
 export function useBilling(getAccessToken, owner, month) {
   const [state, setState] = useState({ data: null, loading: true, error: null })
   const generation = useRef(0)

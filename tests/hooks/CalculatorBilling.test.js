@@ -4,9 +4,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { CalculatorPage } from '../../src/components/CalculatorPage.jsx'
 import { useBilling } from '../../src/hooks/useBilling.js'
-import { useCalendarData } from '../../src/hooks/useCalendarData.js'
 vi.mock('../../src/hooks/useBilling.js', () => ({ useBilling: vi.fn() }))
-vi.mock('../../src/hooks/useCalendarData.js', () => ({ useCalendarData: vi.fn() }))
 const student = {
   id: 'student123', name: 'Alice Smith', aliases: ['Alice Smith'], revision: 2,
   currentAgorot: 30000, currentVersion: 1, paidAgorot: 10000, priorAgorot: 20000, remainingAgorot: 50000,
@@ -15,14 +13,16 @@ const student = {
   request: { id: 'request123', requestId: 'client123', state: 'ready', reusable: true, link: 'https://pay.example/link' },
 }
 const config = { prices: { regular: { 60: 300, 45: 150, 30: 100 }, non_regular: { 60: 300, 45: 150, 30: 100 } } }
-const props = { userEmail: 'teacher@example.com', getAccessToken: async () => 'token', config, customerDetails: { 'Alice Smith': { full_name: 'Alice Smith', phone: '0501234567' } } }
+// App owns the calculation and hands it to the page (see App.jsx).
+const calendar = rows => ({ rows, summary: { month: '2026-08' }, loading: false, error: null, calculate: vi.fn(), calculatedWith: config })
+const aliceLesson = { student: 'Alice Smith', student_type: 'regular', lessons_60: 1, lessons_45: 0, lessons_30: 0 }
+const props = { userEmail: 'teacher@example.com', getAccessToken: async () => 'token', config, calendar: calendar([aliceLesson]), month: '2026-08', onMonthChange: vi.fn(), customerDetails: { 'Alice Smith': { full_name: 'Alice Smith', phone: '0501234567' } } }
 function fixture(overrides = {}) {
   return { data: { month: '2026-08', mode: 'live', recovery: false, students: [student], ...overrides }, loading: false, error: null, refresh: vi.fn(), action: vi.fn() }
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
-  useCalendarData.mockReturnValue({ rows: [{ student: 'Alice Smith', student_type: 'regular', lessons_60: 1, lessons_45: 0, lessons_30: 0 }], summary: { month: '2026-08' }, calculate: vi.fn() })
   useBilling.mockReturnValue(fixture())
 })
 describe('calculator billing', () => {
@@ -37,9 +37,8 @@ describe('calculator billing', () => {
     expect(url.searchParams.get('text')).toContain('https://pay.example/link')
   })
   it('shows students with previous debt even if no calendar lessons were found', () => {
-    useCalendarData.mockReturnValue({ rows: [], summary: { month: '2026-08' }, calculate: vi.fn() })
     useBilling.mockReturnValue(fixture({ students: [{ ...student, currentVersion: null, currentAgorot: 0, invoices: [{ id: 'earlier', month: '2026-07', chargeAgorot: 20000 }], remainingAgorot: 20000, request: null }] }))
-    render(createElement(CalculatorPage, props))
+    render(createElement(CalculatorPage, { ...props, calendar: calendar([]) }))
     expect(screen.getByText('Alice Smith')).toBeTruthy()
     expect(screen.getByText('Saved outstanding: ₪200.00')).toBeTruthy()
     expect(screen.getByText('🔗 הכן קישור').disabled).toBe(false)

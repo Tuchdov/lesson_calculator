@@ -6,6 +6,11 @@ import { scheduleResolvedPayloads } from './payloadRetention.js'
 const REPLAY_FIELDS = ['transactionId', 'transactionToken', 'transactionTypeId', 'paymentType', 'sum', 'firstPaymentSum', 'periodicalPaymentSum', 'paymentsNum', 'allPaymentsNum', 'paymentDate', 'asmachta', 'description', 'fullName', 'payerPhone', 'payerEmail', 'cardSuffix', 'cardType', 'cardTypeCode', 'cardBrand', 'cardBrandCode', 'cardExp', 'processId', 'processToken', 'paymentLinkProcessId', 'paymentLinkProcessToken']
 const DAY = 86_400_000
 
+/**
+ * The AES-GCM key for stored notification payloads.
+ * @param {string} secret PAYMENT_PAYLOAD_KEY, 32 base64 bytes.
+ * @returns {Promise<CryptoKey>} The key; throws a 503 when misconfigured.
+ */
 async function encryptionKey(secret) {
   let bytes
   try { bytes = Uint8Array.from(atob(secret), c => c.charCodeAt(0)) } catch { fail('Payment payload key is not configured correctly.', 503) }
@@ -13,20 +18,49 @@ async function encryptionKey(secret) {
   return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt'])
 }
 
+/**
+ * Encrypts a payload, bound to its record by `context`.
+ * @param {object} data The payload.
+ * @param {string} secret PAYMENT_PAYLOAD_KEY.
+ * @param {string} context The record id.
+ * @returns {Promise<string>} base64 IV and ciphertext.
+ */
 async function seal(data, secret, context) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(context) }, await encryptionKey(secret), new TextEncoder().encode(JSON.stringify(data)))
   return btoa(String.fromCharCode(...iv, ...new Uint8Array(ciphertext)))
 }
 
+/**
+ * Decrypts a payload sealed for the same record.
+ * @param {string} data seal() output.
+ * @param {string} secret PAYMENT_PAYLOAD_KEY.
+ * @param {string} context The record id.
+ * @returns {Promise<object>} The payload.
+ */
 async function unseal(data, secret, context) {
   const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0))
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12), additionalData: new TextEncoder().encode(context) }, await encryptionKey(secret), bytes.slice(12))
   return JSON.parse(new TextDecoder().decode(plain))
 }
 
+/**
+ * Grow payment notifications: intake, matching to link requests, and the
+ * acknowledgement jobs run against Make.
+ * @param {object} db A libSQL client (db.js).
+ * @param {object} options environment, merchant, payloadKey, operationsUrl,
+ *   apiKey, approvalReplaySafe, fetchImpl and now.
+ * @returns {object} receive and runJobs.
+ */
 export function createPaymentEvents(db, { environment, merchant, payloadKey, operationsUrl, apiKey, approvalReplaySafe = false, fetchImpl = fetch, now = Date.now }) {
   // Authentication is supplied by the adapter after checking the forwarding secret.
+  /**
+   * Stores one Grow notification and holds the student's collection until it is
+   * confirmed. Unauthenticated deliveries are quarantined.
+   * @param {object} body The notification.
+   * @param {object} [options] authenticated: whether forwarding was verified.
+   * @returns {Promise<{received: boolean}>} Acknowledgement.
+   */
   async function receive(body, { authenticated = false } = {}) {
     authenticated = authenticated === true
     if (!body || JSON.stringify(body).length > 32768) fail('Invalid notification size.', 400)
@@ -77,6 +111,11 @@ export function createPaymentEvents(db, { environment, merchant, payloadKey, ope
     })
   }
 
+  /**
+   * Leases the next due job (or an expired lease). A reclaimed approval goes to
+   * review unless replay is known to be safe.
+   * @returns {Promise<object | null>} The job, or null when none is due.
+   */
   async function claimJob() {
     return transaction(db, async tx => {
       const job = await one(tx, `SELECT j.* FROM integration_jobs j JOIN payment_events e ON e.id=j.event_id WHERE e.environment=? AND e.merchant=? AND
@@ -88,6 +127,14 @@ export function createPaymentEvents(db, { environment, merchant, payloadKey, ope
       return { ...job, state, attempts: job.attempts + 1, generation: job.generation + 1 }
     })
   }
+  /**
+   * Ends a job's lease, unless a newer worker owns it.
+   * @param {object} job The claimed job.
+   * @param {string} state Its next state.
+   * @param {string | null} [error] Why it needs review.
+   * @param {boolean} [retry] Whether it will run again.
+   * @returns {Promise<void>}
+   */
   async function finish(job, state, error = null, retry = false) {
     await transaction(db, async tx => {
       const result = await tx.execute({ sql: 'UPDATE integration_jobs SET state=?,error=?,next_attempt=?,lease_until=0 WHERE id=? AND generation=? AND state=\'running\'', args: [state, error, now() + Math.min(60 * 60_000, 60_000 * 2 ** job.attempts), job.id, job.generation] })
@@ -96,6 +143,11 @@ export function createPaymentEvents(db, { environment, merchant, payloadKey, ope
       if (!retry && state === 'needs_review') await tx.execute({ sql: 'UPDATE integration_payloads SET purge_after=NULL WHERE id=?', args: [job.event_id] })
     })
   }
+  /**
+   * Runs up to four due jobs within the function's time budget, then expires
+   * and purges payloads that are no longer needed.
+   * @returns {Promise<{processed: number}>} How many jobs ran.
+   */
   async function runJobs() {
     const started = now()
     let processed = 0

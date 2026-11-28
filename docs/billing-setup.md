@@ -71,12 +71,24 @@ The app sends the existing fields plus correlation metadata:
   "request_id": "opaque-server-request-id",
   "billing_reference": "opaque-server-request-id",
   "amount_agorot": 48750,
-  "customer_name": "Customer Name",
+  "customer_name": "Payer Name",
+  "student_name": "Student",
   "amount": 487.5,
   "phone": "0501234567",
-  "description": "Payment description"
+  "description": "Payment description",
+  "invoice_description": "",
+  "payment_profile": "standard",
+  "number_of_lessons": 4
 }
 ```
+
+`customer_name` is the payer (a child's parent), `student_name` whose lessons
+they are. `payment_profile` picks the Router branch (`standard` or `extended`),
+`invoice_description` is the rendered custom invoice text (empty for the
+default wording), and `number_of_lessons` is omitted for a balance-only link.
+These are the same fields the direct scenario already receives
+(`src/api/paymentLinkService.js` `linkRequest`). The amount always comes from the
+saved invoices, earlier unpaid months included.
 
 Map `billing_reference` into Grow Custom Field 1. Select delivery mode `none`,
 regular charge, and a single payment. Set Notify URL to the stable deployed
@@ -153,8 +165,11 @@ That redelivery replaces the anonymous replay payload without duplicating the
 receipt. Each forwarding credential authenticates only that hop; confirmation
 still requires checking Grow.
 
-Existing deployments must run `npm run db:migrate` for migration 002 before
-deploying this version. Older receipts have no recorded forwarding authentication;
+Existing deployments must run `npm run db:migrate` for migrations 002 and 003
+before deploying this version (003 stores each link's preview title, photo and
+payment-details fingerprint). With `PAY_LINK_SECRET` set, links are sent as the
+signed `/api/pay` page so WhatsApp's preview shows the invoice text; the ledger
+keeps the raw Grow link for matching Make's result. Older receipts have no recorded forwarding authentication;
 their existing links and owner decisions are preserved. Unmatched older receipts
 require authenticated redelivery before they can be associated with a request.
 

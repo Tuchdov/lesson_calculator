@@ -11,7 +11,7 @@ export function config() {
   return {
     mode: env.BILLING_MODE || 'shadow', environment: env.GROW_ENVIRONMENT, merchant: env.GROW_MERCHANT_ID,
     payloadKey: env.PAYMENT_PAYLOAD_KEY, operationsUrl: env.MAKE_OPERATIONS_WEBHOOK_URL, apiKey: env.MAKE_API_KEY,
-    webhookUrl: env.MAKE_WEBHOOK_URL, approvalReplaySafe: env.GROW_APPROVAL_REPLAY_SAFE === 'true',
+    webhookUrl: env.MAKE_WEBHOOK_URL, linkSecret: env.PAY_LINK_SECRET, approvalReplaySafe: env.GROW_APPROVAL_REPLAY_SAFE === 'true',
   }
 }
 export async function runtime() {
@@ -20,11 +20,21 @@ export async function runtime() {
   try { version = await one(database, 'SELECT MAX(version) AS version FROM schema_migrations') } catch {
     throw new ServiceError(503, 'Run the billing database migrations before using Billing.')
   }
-  if (version?.version !== 2) throw new ServiceError(503, 'Unsupported billing database version. Run the billing database migrations.')
+  if (version?.version !== 3) throw new ServiceError(503, 'Unsupported billing database version. Run the billing database migrations.')
   const options = config()
   const control = await one(database, 'SELECT environment,merchant FROM billing_control WHERE id=1')
   if (control?.environment !== options.environment || control?.merchant !== options.merchant) throw new ServiceError(503, 'Billing database belongs to another environment/merchant or has not been configured.')
   return { repository: createBillingRepository(database, options), events: createPaymentEvents(database, options), options }
+}
+
+/**
+ * Links point back at whichever deployment minted them.
+ * @param {object} req The Vercel request.
+ * @returns {string | undefined} The https origin.
+ */
+export function requestOrigin(req) {
+  const host = req.headers['x-forwarded-host'] || req.headers.host
+  return host ? `https://${host}` : undefined
 }
 
 export async function caller(req) {

@@ -10,33 +10,6 @@ The plan now includes Grow's documented Make actions and the adversarial-review
 requirements for overlapping links, transaction deduplication, atomic processing,
 reversals, replay payloads, and recovery after restoring a backup.
 
-## Preserve calculation state across a forced re-authentication
-
-**What:** When a background silent token refresh fails and the app falls
-back to `AuthScreen`, the user currently loses whatever calculation was on
-screen (`rows`/`summary` in `useCalendarData`, owned inside `CalculatorPage`,
-which unmounts when `App.jsx`'s `!accessToken` gate flips). Lift that state
-above the auth gate (e.g. into `App.jsx` or a context), or replace the full
-unmount with a lighter "session expired, click to continue" overlay that
-doesn't destroy the underlying page.
-
-**Why:** A user reviewing a completed calculation who then clicks Calculate
-again (e.g. to switch months) and hits an unlucky re-auth loses the table
-they were looking at and has to redo it — not data loss (custom price edits
-persist immediately elsewhere), but a real, avoidable UX rough edge.
-
-**Pros:** Removes the only user-visible rough edge left after the
-token-refresh fix (`plan-eng-review`, 2026-08-11, Outside Voice Issue 11).
-
-**Cons:** Touches state ownership/component architecture beyond the
-auth-refresh fix itself — real scope, not a one-line change.
-
-**Context:** Surfaced during the outside-voice pass of the token-refresh
-plan review. Deliberately deferred out of that PR to keep it scoped to the
-auth bug fix.
-
-**Depends on / blocked by:** Independent follow-up; the token-refresh fix is already on main.
-
 ## Track payment status from Grow's server-to-server callback
 
 **What:** Show a paid/unpaid indicator per student in the calculator table, fed
@@ -86,6 +59,24 @@ The [Turso plan](docs/designs/turso-payment-ledger.md) specifies opening balance
 partial payments, late payments on older links, credits, and students with debt
 but no current-month lessons. Historical local links are not proof of unpaid debt.
 
+## Carry unpaid months into the next payment request
+
+**What:** If a student did not pay last month, the new payment request should cover the
+whole outstanding amount (last month's unpaid balance plus the current month), instead of
+only the current month's lessons.
+
+**Why:** Each month is calculated and messaged on its own, so an unpaid month is easy to
+lose track of and the teacher has to chase and add it up by hand.
+
+**Open questions:** Whether the message shows the months as separate line items or one
+combined total, and how far back to carry.
+
+**Context:** Requested by the user on 2026-10-10. Not started on 2026-10-27 because the
+app has no record of who paid.
+
+**Depends on / blocked by:** "Track payment status from Grow's server-to-server callback"
+above.
+
 ## Make payment-link creation idempotent
 
 **What:** Send a client-generated request id with each payment-link request and have the
@@ -131,3 +122,31 @@ configured, so this needs the alias set up first rather than adding origins one 
 **Context:** Raised by the Codex outside voice during `/plan-eng-review` on 2026-08-24.
 
 **Depends on / blocked by:** Nothing.
+
+## Bulk-send the prepared payment messages on WhatsApp
+
+**What:** Once "Prepare all links" has made a link for every student, add a
+way to send all the WhatsApp payment messages in one go. Each student gets a
+checkbox so the teacher picks who is included (for example, leaving out a student
+who already paid or is away this month).
+
+**Why:** Today each message is sent one at a time from its row: click the
+student's 📱 chip, WhatsApp opens, press send, return, repeat. With ~30 students a
+month, that's the slowest part of collecting payment.
+
+**Pros:** Turns ~30 manual round-trips into choose-and-confirm. The checkboxes also
+give a clear "who still needs a message" view.
+
+**Cons:** `wa.me` links (`src/lib/whatsapp.js`) open one chat per click, and browsers
+block opening many tabs at once. True one-click bulk sending needs the WhatsApp
+Business Cloud API (Meta business verification, approved message templates,
+per-message cost). The cheaper middle ground is a guided queue: send the checked
+students one after another, opening the next chat as each one is sent.
+
+**Context:** Requested by the user on 2026-10-30, after the payment-profile dropdown
+fix (PR #11). Builds on the per-row send in `src/components/EditableTable.jsx` and
+prepare-all in `src/components/CalculatorPage.jsx`.
+
+**Depends on / blocked by:** Choosing between the Business API and the guided
+queue. Fits well with "Track payment status from Grow's server-to-server callback"
+above, which could untick students who already paid.

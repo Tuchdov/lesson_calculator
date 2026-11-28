@@ -2,6 +2,14 @@ import { useState } from 'react'
 import { formatMoney, toAgorot } from '../lib/billing.js'
 import styles from './BillingActions.module.css'
 
+/**
+ * "Manage payments" for one student: record checked payments, refunds,
+ * adjustments, opening balances and renamed calendar names, and resolve
+ * reports, holds and links after checking them in Grow.
+ * @param {object} props student (billing view), billing (useBilling plus
+ *   prepare) and previewCharge (agorot the table shows now).
+ * @returns {import('react').ReactNode} The collapsible actions.
+ */
 export function BillingActions({ student, billing, previewCharge }) {
   const [form, setForm] = useState(null)
   const [amount, setAmount] = useState('')

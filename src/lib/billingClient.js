@@ -1,5 +1,14 @@
 import { sha256Hex } from './userSettings.js'
 
+/**
+ * One authenticated call to a billing endpoint, pinned to the account the page
+ * was loaded for (X-Billing-Owner), so a switched account can't act on it.
+ * @param {Function} getAccessToken Supplies a valid Google access token.
+ * @param {string} path The endpoint.
+ * @param {object} [body] JSON body; omitted for a GET.
+ * @param {object} [options] signal and owner.
+ * @returns {Promise<object>} The response body; throws with the server's error.
+ */
 export async function billingRequest(getAccessToken, path, body, { signal, owner } = {}) {
   if (!owner) throw new Error('Sign in to load Billing.')
   const token = await getAccessToken()
@@ -14,8 +23,15 @@ export async function billingRequest(getAccessToken, path, body, { signal, owner
   return data
 }
 
-// Persist before network dispatch. A new tab with another ID is still protected
-// by the server's active request constraint, which is the final authority.
+/**
+ * Persist before network dispatch. A new tab with another ID is still
+ * protected by the server's active request constraint, which is the final
+ * authority.
+ * @param {string} owner The signed-in account.
+ * @param {object} input The payment request, without its ID.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<string>} The same ID for the same input every time.
+ */
 export async function durableRequestId(owner, input, storage = globalThis.localStorage) {
   const key = `vocalCalc:billingRequest:${await sha256Hex(JSON.stringify([owner, input]))}`
   const previous = storage.getItem(key)
@@ -25,7 +41,22 @@ export async function durableRequestId(owner, input, storage = globalThis.localS
   return requestId
 }
 
-export async function paymentInput(owner, student, month, details) {
-  const input = { studentId: student.id, month, revision: student.revision, studentName: details.full_name || student.name, phone: details.phone }
+/**
+ * The ledger request for one student's link. `link` carries what shapes the
+ * Grow invoice besides the amount (payer, lesson student, profile, invoice
+ * text, lesson count, preview photo); the amount comes from saved invoices on
+ * the server.
+ * @param {string} owner The signed-in account.
+ * @param {object} student The billing student (id, revision).
+ * @param {string} month Month key of the calculation.
+ * @param {object} link studentName (payer), phone, lessonStudent,
+ *   paymentProfile, invoiceDescription, numberOfLessons and previewImage.
+ * @returns {Promise<object>} The request, with its durable requestId.
+ */
+export async function paymentInput(owner, student, month, link) {
+  const input = { studentId: student.id, month, revision: student.revision, studentName: link.studentName, phone: link.phone }
+  for (const field of ['lessonStudent', 'paymentProfile', 'invoiceDescription', 'numberOfLessons', 'previewImage']) {
+    if (link[field] != null && link[field] !== '') input[field] = link[field]
+  }
   return { ...input, requestId: await durableRequestId(owner, input) }
 }

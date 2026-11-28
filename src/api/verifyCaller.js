@@ -2,6 +2,14 @@ import { ServiceError } from './serviceError.js'
 
 const TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo'
 
+/**
+ * Identity is read from Google's answer, never from the request body — the
+ * caller cannot claim to be anyone by changing what it sends.
+ * @param {string} accessToken The caller's Google access token.
+ * @param {object} options allowedEmail, clientId and fetchImpl.
+ * @returns {Promise<string>} The allowed account's email; throws ServiceError
+ *   otherwise.
+ */
 export async function verifyCaller(accessToken, { allowedEmail, clientId, fetchImpl = fetch }) {
   if (!accessToken) throw new ServiceError(401, 'Sign in again.')
 

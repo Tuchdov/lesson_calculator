@@ -8,7 +8,9 @@ import { migrate } from '../../src/api/migrations.js'
 import { readMigrations } from '../../scripts/migrate.js'
 import { createBillingRepository } from '../../src/api/billingRepository.js'
 import { createPaymentEvents } from '../../src/api/paymentEvents.js'
-import { prepareDurableLink, prepareDurableBatch } from '../../src/api/durablePaymentService.js'
+import { prepareDurableLink, prepareDurableBatch, presentBilling } from '../../src/api/durablePaymentService.js'
+import { readPaymentLink } from '../../src/lib/payRedirect.js'
+import { linkInputs } from '../../src/lib/payments.js'
 
 const owner = 'teacher@example.com'
 const options = { environment: 'sandbox', merchant: 'test-merchant', mode: 'live', apiKey: 'test-api-key', payloadKey: Buffer.alloc(32, 7).toString('base64') }
@@ -42,9 +44,9 @@ test('migrations are repeatable, detect changed versions, and rollback a failed 
   const migrations = await readMigrations()
   await migrate(db, migrations)
   await assert.rejects(migrate(db, [{ ...migrations[0], checksum: 'changed' }]), /modified/)
-  await assert.rejects(migrate(db, [...migrations, { version: 3, checksum: 'bad', sql: 'CREATE TABLE should_rollback(id TEXT); INSERT INTO nonexistent VALUES(1)' }]))
+  await assert.rejects(migrate(db, [...migrations, { version: 4, checksum: 'bad', sql: 'CREATE TABLE should_rollback(id TEXT); INSERT INTO nonexistent VALUES(1)' }]))
   assert.equal(await one(db, "SELECT name FROM sqlite_master WHERE name='should_rollback'"), null)
-  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM schema_migrations')).n, 2)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM schema_migrations')).n, 3)
 })
 
 test('partial payments carry once across months and never create a duplicated charge', async t => {
@@ -487,4 +489,60 @@ test('ledger changes require valid revisions and reject stale writes without cha
     await assert.rejects(repo[action](owner, { ...payload, revision: s.revision - 1 }), /Billing changed/, action)
     assert.deepEqual(await snapshot(), records, action)
   }
+})
+
+test('ledger links carry the payer, student, profile, invoice text and preview, and are sent wrapped', async t => {
+  const { repo } = await setup(t)
+  const s = await save(repo, '2026-08', 30000, 'ענבר')
+  const image = 'https://abc123xyz.public.blob.vercel-storage.com/preview/photo-Ab12Cd.jpg'
+  const payload = input(s, { studentName: 'עינת שמש', lessonStudent: 'ענבר', paymentProfile: 'extended', invoiceDescription: 'ייעוץ - {student} - {month}', numberOfLessons: 3, previewImage: image })
+  let sent
+  const provider = {
+    webhookUrl: 'https://make.example/create', apiKey: 'test-key', linkSecret: 'secret', baseUrl: 'https://calc.example.com',
+    fetchImpl: async (_url, request) => {
+      sent = JSON.parse(request.body)
+      return { ok: true, json: async () => ({ status: 1, data: { url: 'https://pay.grow.link/abc~1', paymentLinkProcessId: 'process1', paymentLinkProcessToken: 'token' } }) }
+    },
+  }
+  const prepared = await prepareDurableLink(repo, owner, payload, provider)
+  assert.deepEqual({ ...sent, request_id: undefined, billing_reference: undefined }, {
+    version: 1, request_id: undefined, billing_reference: undefined, amount_agorot: 30000, amount: 300,
+    customer_name: 'עינת שמש', student_name: 'ענבר', phone: '0501234567',
+    description: 'ייעוץ - ענבר - אוגוסט', invoice_description: 'ייעוץ - ענבר - אוגוסט', payment_profile: 'extended', number_of_lessons: 3,
+  })
+  const expected = { growUrl: 'https://pay.grow.link/abc~1', title: 'ייעוץ - ענבר - אוגוסט', image }
+  assert.deepEqual(await readPaymentLink(Object.fromEntries(new URL(prepared.link).searchParams), 'secret'), expected)
+
+  // The raw Grow link is what the ledger keeps; reads present it wrapped too,
+  // with the fingerprint the table compares against today's details.
+  const billing = await repo.getBilling(owner, '2026-08')
+  const request = billing.students[0].request
+  assert.equal(request.link, 'https://pay.grow.link/abc~1')
+  assert.equal(request.inputs, linkInputs({ payerName: 'עינת שמש', phone: '0501234567', lessonStudent: 'ענבר', paymentProfile: 'extended', invoiceDescription: 'ייעוץ - {student} - {month}' }))
+  const shown = await presentBilling(billing, provider)
+  assert.deepEqual(await readPaymentLink(Object.fromEntries(new URL(shown.students[0].request.link).searchParams), 'secret'), expected)
+
+  // A retry returns the same wrapped link without calling Make again.
+  sent = null
+  assert.equal((await prepareDurableLink(repo, owner, payload, provider)).link, prepared.link)
+  assert.equal(sent, null)
+  await assert.rejects(repo.claimRequest(owner, { ...payload, invoiceDescription: 'אחר' }), /different payment details/)
+})
+
+test('ledger links reject invalid invoice fields before claiming a request', async t => {
+  const { repo, db } = await setup(t)
+  const s = await save(repo)
+  const provider = { webhookUrl: 'https://make.example/create', apiKey: 'test-key', fetchImpl: async () => assert.fail('Make must not be called') }
+  for (const [fields, message] of [[{ paymentProfile: 'two words' }, /payment profile/], [{ numberOfLessons: -1 }, /number of lessons/], [{ invoiceDescription: 'x'.repeat(300) }, /too long/]]) {
+    await assert.rejects(prepareDurableLink(repo, owner, input(s, fields), provider), message)
+  }
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_requests')).n, 0)
+})
+
+test('saved calculations may add review extras and rounding, but must still add up', async t => {
+  const { repo } = await setup(t)
+  const calculation = { lessons: { 60: 1, 45: 0, 30: 0 }, prices: { 60: 25000, 45: 0, 30: 0 }, extraAgorot: 4100 }
+  await repo.saveMonth(owner, { month: '2026-08', entries: [{ student: 'Alice Smith', chargeAgorot: 29100, calculation }] })
+  await assert.rejects(repo.saveMonth(owner, { month: '2026-08', entries: [{ student: 'Bob Jones', chargeAgorot: 29200, calculation }] }), /does not match/)
+  await assert.rejects(repo.saveMonth(owner, { month: '2026-08', entries: [{ student: 'Bob Jones', chargeAgorot: 20000, calculation: { ...calculation, extraAgorot: -5000 } }] }), /Invalid amount/)
 })

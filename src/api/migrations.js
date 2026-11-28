@@ -1,5 +1,12 @@
 import { transaction, query } from './db.js'
 
+/**
+ * Applies db/migrations in order inside one transaction, refusing to run
+ * against a database whose applied migrations were changed.
+ * @param {object} db The client.
+ * @param {object[]} migrations version, sql and checksum each.
+ * @returns {Promise<void>}
+ */
 export async function migrate(db, migrations) {
   await db.execute('CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL)')
   return transaction(db, async tx => {

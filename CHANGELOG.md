@@ -11,6 +11,9 @@
 - Prepare payment links in batches with one Google identity check and prevent overlapping active requests for a student.
 - Export saved balances and payment status, or download a lesson-only estimate when billing is unavailable or unsaved.
 - Keep live collection disabled until the billing database and payment integration are configured and reviewed.
+- Ledger links keep the payer and student names, payment profile, custom invoice text, lesson count and WhatsApp preview photo, and are sent through the signed `/api/pay` page (migration 003).
+- A ready link made with different payment details is held until it is closed in Grow, instead of being sent.
+- Saving a month waits until review items, name conflicts and a stale calculation are resolved; removed students stay out of the table.
 
 ## [0.1.0] — 2026-07-01
 

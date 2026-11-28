@@ -3,27 +3,68 @@ import { ServiceError } from './serviceError.js'
 import { normalizeAlias, validateMonth } from '../lib/billing.js'
 import { scheduleResolvedPayloads } from './payloadRetention.js'
 
+/**
+ * A new random row identifier (a UUID without dashes).
+ * @returns {string} The identifier.
+ */
 export const id = () => crypto.randomUUID().replaceAll('-', '')
+/**
+ * Throws the ServiceError the API adapters turn into an HTTP response.
+ * @param {string} message What went wrong, shown to the teacher.
+ * @param {number} [status] HTTP status; 409 by default.
+ * @returns {never} Always throws.
+ */
 export const fail = (message, status = 409) => { throw new ServiceError(status, message) }
+/**
+ * Accepts only an opaque identifier (8–100 URL-safe characters).
+ * @param {*} value The identifier from the request.
+ * @returns {string} It, unchanged; throws a 400 otherwise.
+ */
 export function requireId(value) {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(value)) fail('Invalid request identifier.', 400)
   return value
 }
+/**
+ * Accepts only whole agorot within the ledger's limit.
+ * @param {*} value The amount in agorot.
+ * @param {boolean} [allowZero] Whether 0 is valid.
+ * @returns {number} It, unchanged; throws a 400 otherwise.
+ */
 export function requireMoney(value, allowZero = false) {
   if (!Number.isSafeInteger(value) || value < (allowZero ? 0 : 1) || value > 100_000_000) fail('Invalid amount.', 400)
   return value
 }
+/**
+ * Accepts only a student revision the browser could have read.
+ * @param {*} value The revision from the request.
+ * @returns {void} Throws a 400 when invalid.
+ */
 function requireRevision(value) {
   if (!Number.isSafeInteger(value) || value < 0) fail('Invalid billing revision. Refresh before continuing.', 400)
 }
+/**
+ * How the teacher checked a manual record (5–1000 characters).
+ * @param {*} value The evidence text.
+ * @returns {string} It, trimmed; throws a 400 otherwise.
+ */
 export function requireEvidence(value) {
   if (typeof value !== 'string' || value.trim().length < 5 || value.length > 1000) fail('Record how this was checked in Grow or your payment records.', 400)
   return value.trim()
 }
+/**
+ * What an issued invoice was calculated from, checked against its charge, so
+ * the saved record explains the amount.
+ * @param {object} entry A saveMonth entry: student, chargeAgorot and an
+ *   optional calculation (lessons, prices, extraAgorot, overrideAgorot).
+ * @returns {object} The snapshot stored with the invoice.
+ */
 function calculationSnapshot(entry) {
   if (!entry.calculation) return { student: normalizeAlias(entry.student), chargeAgorot: entry.chargeAgorot }
-  const { lessons, prices, overrideAgorot } = entry.calculation
-  const snapshot = { student: normalizeAlias(entry.student), chargeAgorot: entry.chargeAgorot, lessons: {}, prices: {}, overrideAgorot: overrideAgorot ?? null }
+  // extraAgorot: what review items and whole-shekel rounding add on top of
+  // the lessons (rowPricing.js computeRowAmount).
+  const { lessons, prices, overrideAgorot, extraAgorot = 0 } = entry.calculation
+  requireMoney(extraAgorot, true)
+  const snapshot = { student: normalizeAlias(entry.student), chargeAgorot: entry.chargeAgorot, lessons: {}, prices: {}, extraAgorot, overrideAgorot: overrideAgorot ?? null }
   for (const duration of ['60', '45', '30']) {
     if (!Number.isSafeInteger(lessons?.[duration]) || lessons[duration] < 0 || lessons[duration] > 1000) fail('Invalid lesson count.', 400)
     requireMoney(prices?.[duration], true)
@@ -31,32 +72,74 @@ function calculationSnapshot(entry) {
     snapshot.prices[duration] = prices[duration]
   }
   if (overrideAgorot != null) requireMoney(overrideAgorot, true)
-  const calculated = ['60', '45', '30'].reduce((n, duration) => n + lessons[duration] * prices[duration], 0)
+  const calculated = ['60', '45', '30'].reduce((n, duration) => n + lessons[duration] * prices[duration], extraAgorot)
   if ((overrideAgorot ?? calculated) !== entry.chargeAgorot) fail('Invoice calculation does not match the saved charge.', 400)
   return snapshot
 }
+/**
+ * Accepts only a "YYYY-MM" billing month.
+ * @param {*} month The month from the request.
+ * @returns {string} It, unchanged; throws a 400 otherwise.
+ */
 function monthKey(month) {
   if (!validateMonth(month)) fail('Invalid billing month.', 400)
   return month
 }
+/**
+ * SHA-256 of a value's JSON, for idempotency keys and payload hashes.
+ * @param {*} value Any JSON-serializable value.
+ * @returns {Promise<string>} The hex digest.
+ */
 export async function digest(value) {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value)))
   return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('')
 }
 
+/**
+ * The billing ledger for one Grow environment and merchant: invoices,
+ * balances, payment-link requests and manually recorded payments. Every write
+ * runs in a transaction and checks the student's revision, so a stale tab can't
+ * overwrite a newer record.
+ * @param {object} db A libSQL client (db.js).
+ * @param {object} options environment, merchant, mode ("shadow", "live" or
+ *   "recovery") and now.
+ * @returns {object} The repository's operations.
+ */
 export function createBillingRepository(db, { environment, merchant, mode = 'shadow', now = Date.now }) {
   if (!['sandbox', 'production'].includes(environment) || !merchant) fail('Configure the billing environment and merchant.', 503)
   const scope = ['grow', environment, merchant]
   const financialIdentity = transactionId => JSON.stringify([...scope, transactionId])
+  /**
+   * Loads one of the owner's students, optionally requiring a revision.
+   * @param {object} tx The transaction.
+   * @param {string} owner The teacher.
+   * @param {string} studentId The student.
+   * @param {number} [revision] The revision the caller last read.
+   * @returns {Promise<object>} The student row; throws when missing or changed.
+   */
   async function student(tx, owner, studentId, revision) {
     const row = await one(tx, 'SELECT * FROM students WHERE owner_id=? AND id=?', [owner, studentId])
     if (!row) fail('Student not found.', 404)
     if (revision !== undefined && revision !== row.revision) fail('Billing changed. Refresh before continuing.')
     return row
   }
+  /**
+   * Marks a student's billing as changed, invalidating older tabs and links.
+   * @param {object} tx The transaction.
+   * @param {string} studentId The student.
+   * @returns {Promise<void>}
+   */
   async function updateRevision(tx, studentId) {
     await tx.execute({ sql: 'UPDATE students SET revision=revision+1 WHERE id=?', args: [studentId] })
   }
+  /**
+   * Recomputes why collection is paused for a student (an unconfirmed report,
+   * unapplied credit, a conflicting link result or an unreviewed historical
+   * link), or clears it.
+   * @param {object} tx The transaction.
+   * @param {string} studentId The student.
+   * @returns {Promise<void>}
+   */
   async function refreshHold(tx, studentId) {
     const pending = await one(tx, `SELECT e.id FROM payment_events e JOIN payment_requests r ON r.id=e.request_id
       WHERE r.student_id=? AND e.state NOT IN ('confirmed','dismissed') LIMIT 1`, [studentId])
@@ -65,10 +148,25 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     const legacy = await one(tx, 'SELECT id FROM legacy_links WHERE student_id=? AND reviewed=0 LIMIT 1', [studentId])
     await tx.execute({ sql: 'UPDATE students SET hold=? WHERE id=?', args: [pending ? 'Payment reported — check Grow before collecting again.' : credit ? 'Unapplied payment credit — review before collecting again.' : conflict ? 'Conflicting link results — review in Grow.' : legacy ? 'Historical payment link — check its payment/closure status in Grow.' : null, studentId] })
   }
+  /**
+   * Every calendar name the owner's students are known by.
+   * @param {object} tx The transaction.
+   * @param {string} owner The teacher.
+   * @returns {Promise<Map<string, object>>} Student rows by alias.
+   */
   async function aliasMap(tx, owner) {
     const rows = await query(tx, 'SELECT s.*,a.alias FROM students s JOIN student_aliases a ON a.student_id=s.id WHERE a.owner_id=?', [owner])
     return new Map(rows.map(row => [row.alias, row]))
   }
+  /**
+   * The student a calendar name belongs to, queuing a new one (and its alias)
+   * when the name is unknown.
+   * @param {string} owner The teacher.
+   * @param {string} name The normalized calendar name.
+   * @param {Map<string, object>} aliases aliasMap(), updated in place.
+   * @param {object[]} statements The batch the inserts are added to.
+   * @returns {object} The student row.
+   */
   function importedStudent(owner, name, aliases, statements) {
     if (!name || name.length > 160) fail('Invalid student name.', 400)
     if (aliases.has(name)) return aliases.get(name)
@@ -78,10 +176,26 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     aliases.set(name, row)
     return row
   }
+  /**
+   * A student's unpaid invoices up to a month, oldest first.
+   * @param {object} tx The transaction.
+   * @param {string} owner The teacher.
+   * @param {string} studentId The student.
+   * @param {string} month The last month included.
+   * @returns {Promise<object[]>} Invoice balances with `outstanding`.
+   */
   async function outstanding(tx, owner, studentId, month) {
     return query(tx, `SELECT *, total_agorot-paid_agorot AS outstanding FROM invoice_balances
       WHERE owner_id=? AND student_id=? AND month<=? AND total_agorot>paid_agorot ORDER BY month,id`, [owner, studentId, month])
   }
+  /**
+   * Applies a payment to invoices in order, never beyond what each still owes;
+   * any remainder stays as unapplied credit.
+   * @param {object} tx The transaction.
+   * @param {object} payment The payment row.
+   * @param {object[]} invoices Targets in order, each with an optional `cap`.
+   * @returns {Promise<void>}
+   */
   async function allocate(tx, payment, invoices) {
     let remaining = payment.amount_agorot
     const balances = await query(tx, 'SELECT id,total_agorot-paid_agorot AS outstanding FROM invoice_balances WHERE owner_id=? AND student_id=?', [payment.owner_id, payment.student_id])
@@ -97,6 +211,16 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     }
     if (statements.length) await tx.batch(statements)
   }
+  /**
+   * Undoes part of a payment's allocations, newest invoice first, with
+   * offsetting rows (history is never rewritten).
+   * @param {object} tx The transaction.
+   * @param {string} owner The teacher.
+   * @param {string} studentId The student.
+   * @param {string} paymentId The payment.
+   * @param {number} amount Agorot to unwind.
+   * @returns {Promise<void>}
+   */
   async function reverseAllocations(tx, owner, studentId, paymentId, amount) {
     const allocations = await query(tx, `SELECT a.*, a.agorot + COALESCE((SELECT SUM(r.agorot) FROM payment_allocations r WHERE r.reverses_id=a.id),0) AS available
       FROM payment_allocations a JOIN invoices i ON i.id=a.invoice_id WHERE a.payment_id=? AND a.agorot>0 ORDER BY i.month DESC,a.rowid DESC`, [paymentId])
@@ -112,6 +236,13 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     if (statements.length) await tx.batch(statements)
   }
 
+  /**
+   * Everything the calculator shows for a month: each student's saved charge,
+   * earlier balance, payments, pending reports, holds and payment-link request.
+   * @param {string} owner The teacher.
+   * @param {string} month Month key.
+   * @returns {Promise<object>} The billing view.
+   */
   async function getBilling(owner, month) {
     monthKey(month)
     return transaction(db, async tx => {
@@ -151,13 +282,21 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
             pending: pending.filter(e => e.student_id === s.id).map(e => ({ id: e.id, transactionId: e.transaction_id, amountAgorot: e.amount_agorot, statusCode: e.status_code, state: e.state, supported: !!e.supported })),
             payments: payments.filter(p => p.student_id === s.id).map(p => ({ id: p.id, source: p.source, amountAgorot: p.amount_agorot, netAgorot: p.net_agorot, creditAgorot: p.net_agorot - p.allocated_agorot })),
             reviewRequests: requests.filter(r => r.student_id === s.id && r.state === 'needs_review' && !r.holds_slot).map(r => ({ id: r.id, processIds: processIds(r) })),
-            request: request ? { id: request.id, requestId: request.request_id, state: request.state, reusable, amountAgorot: request.amount_agorot, link: reusable ? request.url : null, processIds: processIds(request) } : null,
+            request: request ? { id: request.id, requestId: request.request_id, state: request.state, reusable, amountAgorot: request.amount_agorot, link: reusable ? request.url : null, title: request.link_title, image: request.link_image, inputs: request.link_inputs, processIds: processIds(request) } : null,
           }
         }),
       }
     }, 'read')
   }
 
+  /**
+   * Issues the month's invoices. An invoice already issued must match exactly;
+   * changing it needs an explicit adjustment.
+   * @param {string} owner The teacher.
+   * @param {object} input month and entries (student, chargeAgorot, version,
+   *   calculation).
+   * @returns {Promise<object>} getBilling() after the save.
+   */
   async function saveMonth(owner, { month, entries }) {
     monthKey(month)
     if (!Array.isArray(entries) || !entries.length || entries.length > 100) fail('Provide 1–100 invoice entries.', 400)
@@ -190,10 +329,25 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, month)
   }
 
-  async function claimRequest(owner, input) {
+  /**
+   * Reserves the student's single payment-link slot before Make is called, with
+   * the amount fixed from saved invoices. Retrying the same requestId returns the
+   * existing request instead of dispatching again.
+   * @param {string} owner The teacher.
+   * @param {object} input studentId, requestId, revision, month and the link
+   *   fields (see billingClient.js paymentInput).
+   * @param {object} [link] title, image and inputs (payments.js linkInputs)
+   *   kept to present and check the link later.
+   * @returns {Promise<object>} The request row, with `dispatch` true when the
+   *   caller should call Make.
+   */
+  async function claimRequest(owner, input, link = {}) {
     requireId(input.requestId)
     monthKey(input.month)
-    const payloadHash = await digest([input.studentId, input.month, input.revision, input.studentName, input.phone])
+    // Every field that shapes the Grow invoice, so a request ID can't be
+    // reused for a link with different wording, profile or preview.
+    const details = [input.lessonStudent, input.paymentProfile, input.invoiceDescription, input.numberOfLessons, input.previewImage].map(v => v ?? null)
+    const payloadHash = await digest([input.studentId, input.month, input.revision, input.studentName, input.phone, ...(details.some(v => v !== null) ? [details] : [])])
     return transaction(db, async tx => {
       const control = await one(tx, 'SELECT mode FROM billing_control WHERE id=1')
       if (mode !== 'live' || control?.mode !== 'normal') fail('Collection is disabled until billing setup/recovery is complete.', 503)
@@ -212,12 +366,19 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       const amount = bills.reduce((n, b) => n + b.outstanding, 0)
       requireMoney(amount)
       const request = { id: id(), owner_id: owner, student_id: s.id, request_id: input.requestId, revision: s.revision, amount_agorot: amount, month: input.month, state: 'dispatching', snapshot: JSON.stringify(bills.map(i => [i.id, i.version, i.outstanding])), environment, merchant, dispatch: true }
-      await tx.execute({ sql: 'INSERT INTO payment_requests(id,owner_id,student_id,request_id,payload_hash,snapshot,revision,amount_agorot,month,state,environment,merchant) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', args: [request.id, owner, s.id, input.requestId, payloadHash, request.snapshot, s.revision, amount, input.month, request.state, environment, merchant] })
+      await tx.execute({ sql: 'INSERT INTO payment_requests(id,owner_id,student_id,request_id,payload_hash,snapshot,revision,amount_agorot,month,state,environment,merchant,link_title,link_image,link_inputs) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', args: [request.id, owner, s.id, input.requestId, payloadHash, request.snapshot, s.revision, amount, input.month, request.state, environment, merchant, link.title ?? null, link.image ?? null, link.inputs ?? null] })
       for (const bill of bills) await tx.execute({ sql: 'INSERT INTO request_items(request_id,owner_id,student_id,invoice_id,agorot,invoice_version) VALUES(?,?,?,?,?,?)', args: [request.id, owner, s.id, bill.id, bill.outstanding, bill.version] })
       return request
     })
   }
 
+  /**
+   * Records Make's result for a request. A different result for the same
+   * request, or one arriving after it was closed, is held for review.
+   * @param {string} requestId The ledger request.
+   * @param {object} result link, processId, processToken and amountAgorot.
+   * @returns {Promise<{state: string}>} The request's state afterwards.
+   */
   async function completeRequest(requestId, { link, processId, processToken, amountAgorot }) {
     requireId(requestId)
     if (typeof link !== 'string' || !link.startsWith('https://') || typeof processId !== 'string' || !/^[\w-]{1,100}$/.test(processId) || typeof processToken !== 'string' || !processToken || processToken.length > 300) fail('Invalid payment result.', 400)
@@ -244,10 +405,22 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       return { state }
     })
   }
+  /**
+   * Marks a dispatch whose outcome was lost, so it is never retried blindly.
+   * @param {string} requestId The ledger request.
+   * @returns {Promise<void>}
+   */
   async function unknownRequest(requestId) {
     await db.execute({ sql: "UPDATE payment_requests SET state='unknown' WHERE id=? AND state='dispatching'", args: [requestId] })
   }
 
+  /**
+   * Records a cash or bank payment the teacher checked, idempotent by actionId.
+   * @param {string} owner The teacher.
+   * @param {object} input studentId, revision, actionId, month, source,
+   *   amountAgorot and evidence.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function recordManual(owner, input) {
     requireRevision(input.revision)
     requireId(input.actionId)
@@ -272,6 +445,12 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, input.month)
   }
 
+  /**
+   * Posts a reported Grow payment after the teacher checked it in Grow.
+   * @param {string} owner The teacher.
+   * @param {object} input eventId, month and evidence.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function confirmEvent(owner, input) {
     monthKey(input.month)
     const evidence = requireEvidence(input.evidence)
@@ -306,6 +485,14 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, monthKey(input.month))
   }
 
+  /**
+   * Frees a student's link slot once the teacher confirmed the link is closed
+   * in Grow and Make has stopped retrying.
+   * @param {string} owner The teacher.
+   * @param {object} input requestId, revision, month, evidence, providerClosed
+   *   and dispatchSettled.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function closeRequest(owner, input) {
     requireRevision(input.revision)
     monthKey(input.month)
@@ -326,6 +513,13 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, monthKey(input.month))
   }
 
+  /**
+   * Dismisses a payment report without changing balances, after it was
+   * reconciled in Grow.
+   * @param {string} owner The teacher.
+   * @param {object} input eventId, month and evidence.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function resolveEvent(owner, input) {
     monthKey(input.month)
     const evidence = requireEvidence(input.evidence)
@@ -348,6 +542,14 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, input.month)
   }
 
+  /**
+   * Records a refund or correction already made, consuming unapplied credit
+   * first and then reopening invoices.
+   * @param {string} owner The teacher.
+   * @param {object} input paymentId, revision, actionId, month, amountAgorot and
+   *   evidence.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function reversePayment(owner, input) {
     requireRevision(input.revision)
     monthKey(input.month)
@@ -373,6 +575,14 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, monthKey(input.month))
   }
 
+  /**
+   * Changes an issued invoice's charge through a recorded adjustment; lowering
+   * it below what was paid turns the difference into held credit.
+   * @param {string} owner The teacher.
+   * @param {object} input invoiceId, revision, actionId, month, chargeAgorot and
+   *   evidence.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function adjustInvoice(owner, input) {
     requireRevision(input.revision)
     monthKey(input.month)
@@ -409,6 +619,12 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, monthKey(input.month))
   }
 
+  /**
+   * Links another calendar name to a student, so a rename keeps its history.
+   * @param {string} owner The teacher.
+   * @param {object} input studentId, alias and month.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function addAlias(owner, input) {
     monthKey(input.month)
     const alias = normalizeAlias(input.alias)
@@ -422,6 +638,13 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, monthKey(input.month))
   }
 
+  /**
+   * Records debt from before the first saved month, once per student.
+   * @param {string} owner The teacher.
+   * @param {object} input studentId, revision, actionId, month, amountAgorot and
+   *   evidence.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function openingBalance(owner, input) {
     requireRevision(input.revision)
     requireId(input.actionId)
@@ -442,6 +665,14 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, input.month)
   }
 
+  /**
+   * Imports links saved in the browser before the ledger. They hold
+   * collection until reviewed and never create debt.
+   * @param {string} owner The teacher.
+   * @param {object} input month and entries (month, student, link,
+   *   amountAgorot).
+   * @returns {Promise<{imported: number}>} How many were read.
+   */
   async function importLegacy(owner, input) {
     monthKey(input.month)
     if (!Array.isArray(input.entries) || input.entries.length > 500) fail('Provide at most 500 historical links.', 400)
@@ -467,6 +698,12 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     })
     return { imported: entries.length }
   }
+  /**
+   * Clears a historical link's hold after the teacher checked it in Grow.
+   * @param {string} owner The teacher.
+   * @param {object} input legacyId, month, evidence and providerClosed.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function resolveLegacy(owner, input) {
     monthKey(input.month)
     const evidence = requireEvidence(input.evidence)
@@ -486,12 +723,24 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     return getBilling(owner, input.month)
   }
 
+  /**
+   * One payment-link request's state, for Make's operations.
+   * @param {string} owner The teacher.
+   * @param {string} requestId The ledger request.
+   * @returns {Promise<object>} id, state, studentId and amountAgorot.
+   */
   async function getRequest(owner, requestId) {
     requireId(requestId)
     const r = await one(db, 'SELECT id,state,student_id,amount_agorot FROM payment_requests WHERE owner_id=? AND id=?', [owner, requestId])
     if (!r) fail('Payment request not found.', 404)
     return { id: r.id, state: r.state, studentId: r.student_id, amountAgorot: r.amount_agorot }
   }
+  /**
+   * Records that a payment acknowledgement was checked in Make by hand.
+   * @param {string} owner The teacher.
+   * @param {object} input jobId, month and evidence.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
   async function resolveApproval(owner, input) {
     monthKey(input.month)
     const evidence = requireEvidence(input.evidence)

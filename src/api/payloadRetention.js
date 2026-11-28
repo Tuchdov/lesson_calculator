@@ -1,5 +1,12 @@
 // Receipts share one financial transaction and one approval. Every resolved
 // receipt must get a deadline, including duplicates confirmed after approval.
+/**
+ * Gives every fully resolved notification payload a purge deadline (see the
+ * comment above).
+ * @param {object} tx The transaction.
+ * @param {number} now The current time in ms.
+ * @returns {Promise<void>}
+ */
 export async function scheduleResolvedPayloads(tx, now) {
   await tx.execute({
     sql: `UPDATE integration_payloads SET purge_after=COALESCE(purge_after,?)
