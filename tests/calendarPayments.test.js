@@ -16,6 +16,10 @@ import {
   resolveSavedStudent,
   savedNameConflicts,
   rowNeedsRecalc,
+  mergedStudentName,
+  addStudentMerge,
+  removeStudentMerge,
+  datedStudentMerges,
 } from '../src/lib/calendarPayments.js'
 import { computeRowAmount } from '../src/lib/rowPricing.js'
 
@@ -765,4 +769,140 @@ Deno.test('hasSavedPrice: any filled number in a flat or tiered entry', () => {
 Deno.test('currentMonthKey: formats YYYY-MM with a zero-padded month', () => {
   assertEquals(currentMonthKey(new Date(2026, 0, 15)), '2026-01')
   assertEquals(currentMonthKey(new Date(2026, 9, 28)), '2026-10')
+})
+
+// --- Student merges -----------------------------------------------------------
+
+// Value: protects=events under a merged name are counted as the target student (one row, lessons added up, regularity from both); fails_when=calculatePayments ignores config.student_merges and the merged name gets its own row; why_new=teacher can now merge two names into one student; seam=none
+Deno.test('calculatePayments: bills a merged name as the student it was merged into', () => {
+  const events = [
+    makeLessonEvent('Dani - פיתוח קול', '2026-03-03T10:00:00Z', '2026-03-03T11:00:00Z'),
+    makeLessonEvent('Daniel Cohen - פיתוח קול', '2026-03-10T10:00:00Z', '2026-03-10T11:00:00Z'),
+  ]
+  const config = { ...BASE_CONFIG, student_merges: { Dani: 'Daniel Cohen' } }
+  const { rows } = calculatePayments(events, config, '2026-03')
+  assertEquals(rows.length, 1)
+  assertEquals(rows[0].student, 'Daniel Cohen')
+  assertEquals(rows[0].lessons_60, 2)
+  assertEquals(rows[0].merged_names, ['Dani'])
+})
+
+Deno.test('calculatePayments: a merge into a saved spelling bills under that spelling', () => {
+  const events = [
+    makeLessonEvent('Dani - פיתוח קול', '2026-03-03T10:00:00Z', '2026-03-03T11:00:00Z'),
+  ]
+  const config = {
+    ...BASE_CONFIG,
+    custom_prices: { 'Daniel Cohen (9.5)': { '60': 300, '45': 250, '30': 200 } },
+    student_merges: { Dani: 'Daniel Cohen' },
+  }
+  const { rows } = calculatePayments(events, config, '2026-03')
+  assertEquals(rows[0].student, 'Daniel Cohen (9.5)')
+  assertEquals(rows[0].amount_due, 300)
+})
+
+Deno.test('calculatePayments: rows without merges carry no merged_names', () => {
+  const events = [makeLessonEvent('Dani - פיתוח קול', '2026-03-03T10:00:00Z', '2026-03-03T11:00:00Z')]
+  const { rows } = calculatePayments(events, BASE_CONFIG, '2026-03')
+  assertFalse('merged_names' in rows[0])
+})
+
+Deno.test('mergedStudentName: follows merges, by name or normalized name, and stops on a loop', () => {
+  assertEquals(mergedStudentName('Dani', {}), 'Dani')
+  assertEquals(mergedStudentName('Dani', { Dani: 'Daniel Cohen' }), 'Daniel Cohen')
+  assertEquals(mergedStudentName('Dani', { Dani: 'Dan', Dan: 'Daniel Cohen' }), 'Daniel Cohen')
+  assertEquals(mergedStudentName('Dani', { Dani: 'Dan', Dan: 'Dani' }), 'Dani')
+  // A range applies from its month and up to (not including) its end month;
+  // without a month, the open range applies.
+  const ranged = { Dani: [{ into: 'Dan', until: '2026-03' }, { into: 'Daniel Cohen', from: '2026-03', until: '2026-05' }] }
+  assertEquals(mergedStudentName('Dani', ranged, '2026-02'), 'Dan')
+  assertEquals(mergedStudentName('Dani', ranged, '2026-03'), 'Daniel Cohen')
+  assertEquals(mergedStudentName('Dani', ranged, '2026-05'), 'Dani')
+  assertEquals(mergedStudentName('Dani', ranged), 'Dani')
+  assertEquals(mergedStudentName('Dani', { Dani: [{ into: 'Daniel Cohen', from: '2026-03' }] }), 'Daniel Cohen')
+})
+
+Deno.test('addStudentMerge: stores calendar names and the month it starts', () => {
+  assertEquals(addStudentMerge({}, 'Dani (9.5)', 'Daniel Cohen (mom)', '2026-03'), { Dani: [{ into: 'Daniel Cohen', from: '2026-03' }] })
+  // Dan was merged into Dani; merging Dani away keeps Dan on Dani, so Dan
+  // follows Dani to Daniel Cohen only from the new merge's month.
+  const dan = [{ into: 'Dani', from: '2026-01' }]
+  const merges = addStudentMerge({ Dan: dan }, 'Dani', 'Daniel Cohen', '2026-03')
+  assertEquals(merges, { Dan: dan, Dani: [{ into: 'Daniel Cohen', from: '2026-03' }] })
+  assertEquals(mergedStudentName('Dan', merges, '2026-02'), 'Dani')
+  assertEquals(mergedStudentName('Dan', merges, '2026-03'), 'Daniel Cohen')
+  // Merging a student into itself changes nothing.
+  const same = { Dan: dan }
+  assertEquals(addStudentMerge(same, 'Dani', 'Dani (9.5)', '2026-03'), same)
+})
+
+Deno.test('addStudentMerge: re-merging ends the earlier merge at the new month', () => {
+  const merges = addStudentMerge({ Dani: [{ into: 'Dan', from: '2026-01' }] }, 'Dani', 'Daniel Cohen', '2026-03')
+  assertEquals(merges.Dani, [{ into: 'Dan', from: '2026-01', until: '2026-03' }, { into: 'Daniel Cohen', from: '2026-03' }])
+  assertEquals(mergedStudentName('Dani', merges, '2026-02'), 'Dan')
+  assertEquals(mergedStudentName('Dani', merges, '2026-04'), 'Daniel Cohen')
+})
+
+Deno.test('addStudentMerge: merging a target back into its merged name never loops', () => {
+  const merges = addStudentMerge({ Dani: [{ into: 'Daniel Cohen', from: '2026-01' }] }, 'Daniel Cohen', 'Dani', '2026-03')
+  for (const month of ['2026-02', '2026-03', '2026-04']) {
+    assertEquals(mergedStudentName('Dani', merges, month), mergedStudentName('Daniel Cohen', merges, month))
+  }
+})
+
+// Value: protects=a merge made while working on an earlier month never rewrites how later, already-decided months bill; fails_when=addStudentMerge deletes the target's later merge or overwrites the source's; why_new=merges now record months; seam=none
+Deno.test('addStudentMerge: a merge for an earlier month leaves later merges alone', () => {
+  // April: Daniel Cohen merged into Dani. Then, on March, Dani into Daniel Cohen.
+  const april = addStudentMerge({}, 'Daniel Cohen', 'Dani', '2026-04')
+  const merges = addStudentMerge(april, 'Dani', 'Daniel Cohen', '2026-03')
+  assertEquals(mergedStudentName('Dani', merges, '2026-03'), 'Daniel Cohen')
+  for (const month of ['2026-04', '2026-06']) {
+    assertEquals(mergedStudentName('Dani', merges, month), 'Dani')
+    assertEquals(mergedStudentName('Daniel Cohen', merges, month), 'Dani')
+  }
+  // Dani joins Daniel from May; merged into Dana on March, May still bills as Daniel.
+  const may = { Dani: [{ into: 'Daniel', from: '2026-05' }] }
+  const dana = addStudentMerge(may, 'Dani', 'Dana', '2026-03')
+  assertEquals(mergedStudentName('Dani', dana, '2026-02'), 'Dani')
+  assertEquals(mergedStudentName('Dani', dana, '2026-04'), 'Dana')
+  assertEquals(mergedStudentName('Dani', dana, '2026-05'), 'Daniel')
+})
+
+// Value: protects=a merge made while working on one month never changes what an earlier month bills; fails_when=calculatePayments applies every merge regardless of month; why_new=merges now record the month they start; seam=none
+Deno.test('calculatePayments: a merge applies from its month on', () => {
+  const merges = { Dani: [{ into: 'Daniel Cohen', from: '2026-03' }] }
+  const feb = [
+    makeLessonEvent('Dani - פיתוח קול', '2026-02-03T10:00:00Z', '2026-02-03T11:00:00Z'),
+    makeLessonEvent('Daniel Cohen - פיתוח קול', '2026-02-10T10:00:00Z', '2026-02-10T11:00:00Z'),
+  ]
+  const before = calculatePayments(feb, { ...BASE_CONFIG, student_merges: merges }, '2026-02')
+  assertEquals(before.rows.map(r => r.student).sort(), ['Dani', 'Daniel Cohen'])
+  const mar = [
+    makeLessonEvent('Dani - פיתוח קול', '2026-03-03T10:00:00Z', '2026-03-03T11:00:00Z'),
+    makeLessonEvent('Daniel Cohen - פיתוח קול', '2026-03-10T10:00:00Z', '2026-03-10T11:00:00Z'),
+  ]
+  const after = calculatePayments(mar, { ...BASE_CONFIG, student_merges: merges }, '2026-03')
+  assertEquals(after.rows.map(r => r.student), ['Daniel Cohen'])
+  assertEquals(after.rows[0].merged_names, ['Dani'])
+})
+
+// Value: protects=unmerging while on one month never changes a month already billed merged; fails_when=removeStudentMerge deletes the whole merge; why_new=merges now record months; seam=none
+Deno.test('removeStudentMerge: separates the name from the month on, earlier months stay merged', () => {
+  const merges = { Dani: [{ into: 'Daniel Cohen', from: '2026-03' }], Dan: [{ into: 'Daniel Cohen', from: '2026-03' }] }
+  const next = removeStudentMerge(merges, 'Dani (9.5)', '2026-05')
+  assertEquals(next, { Dani: [{ into: 'Daniel Cohen', from: '2026-03', until: '2026-05' }], Dan: merges.Dan })
+  assertEquals(mergedStudentName('Dani', next, '2026-04'), 'Daniel Cohen')
+  assertEquals(mergedStudentName('Dani', next, '2026-05'), 'Dani')
+  // Unmerging in the merge's own month removes it; a later merge is kept.
+  const later = { Dani: [{ into: 'Daniel Cohen', from: '2026-03', until: '2026-06' }, { into: 'Dan', from: '2026-06' }] }
+  assertEquals(removeStudentMerge(later, 'Dani', '2026-03'), { Dani: [{ into: 'Dan', from: '2026-06' }] })
+  assertEquals(removeStudentMerge({ Dani: [{ into: 'Dan', from: '2026-03' }] }, 'Dani', '2026-03'), {})
+  // A name that isn't merged changes nothing.
+  assertEquals(removeStudentMerge(merges, 'Noa', '2026-05'), merges)
+})
+
+Deno.test('datedStudentMerges: gives undated merges a start month', () => {
+  const dated = { Dan: [{ into: 'Daniel Cohen', from: '2026-01' }] }
+  assertEquals(datedStudentMerges({ Dani: 'Daniel Cohen', ...dated }, '2026-11'), { Dani: [{ into: 'Daniel Cohen', from: '2026-11' }], ...dated })
+  assertEquals(datedStudentMerges(dated, '2026-11'), dated)
 })

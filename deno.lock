@@ -12,6 +12,7 @@
     "npm:eslint-plugin-react-hooks@^7.1.1": "7.1.1_eslint@10.3.0",
     "npm:eslint-plugin-react-refresh@~0.5.2": "0.5.2_eslint@10.3.0",
     "npm:eslint@^10.3.0": "10.3.0",
+    "npm:espree@^11.2.0": "11.2.0",
     "npm:globals@^17.6.0": "17.6.0",
     "npm:jsdom@^30.1.3": "30.1.3",
     "npm:react-dom@^19.2.6": "19.2.6_react@19.2.6",
@@ -557,14 +558,14 @@
     "@vitest/spy@5.0.5": {
       "integrity": "sha512-lwJRExuH417257Q5wv9QYugN9IMJkoxcrKrYxGPQkBzl7wlNpTUxD/5yNX4ESKVUIShKPgkGchYPFMWOOk0wzw=="
     },
-    "acorn-jsx@5.3.2_acorn@8.16.0": {
+    "acorn-jsx@5.3.2_acorn@8.19.0": {
       "integrity": "sha512-rq9s+JNhf0IChjtDXxllJ7g41oZk5SlXtp0LHwyA5cejwn7vKmKp4pPri6YEePv2PU65sAsegbXtIinmDFDXgQ==",
       "dependencies": [
         "acorn"
       ]
     },
-    "acorn@8.16.0": {
-      "integrity": "sha512-UVJyE9MttOsBQIDKw1skb9nAwQuR5wuGD3+82K6JgJlm/Y+KI92oNsMNGZCYdDsVtRHSak0pcV5Dno5+4jh9sw==",
+    "acorn@8.19.0": {
+      "integrity": "sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw==",
       "bin": true
     },
     "ajv@6.15.0": {
@@ -1460,6 +1461,7 @@
         "npm:eslint-plugin-react-hooks@^7.1.1",
         "npm:eslint-plugin-react-refresh@~0.5.2",
         "npm:eslint@^10.3.0",
+        "npm:espree@^11.2.0",
         "npm:globals@^17.6.0",
         "npm:jsdom@^30.1.3",
         "npm:react-dom@^19.2.6",
