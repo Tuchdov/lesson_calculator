@@ -137,6 +137,7 @@ export async function createPaymentLink({
   invoiceDescription,
   lessonStudent,
   previewImage,
+  alternativeLink,
   allowedEmail,
   clientId,
   webhookUrl,
@@ -184,6 +185,14 @@ export async function createPaymentLink({
     : ''
   if (customDescription.length > MAX_INVOICE_DESCRIPTION) {
     throw new ServiceError(400, 'Invoice description is too long.')
+  }
+
+  if (alternativeLink != null) {
+    if (typeof alternativeLink !== 'string' || !/^https:\/\/pay\.grow\.link\/[A-Za-z0-9~_-]{1,200}$/.test(alternativeLink)) {
+      throw new ServiceError(400, 'Invalid Grow link.')
+    }
+    if (!linkSecret || !baseUrl) throw new ServiceError(500, 'Payment link preview is not configured.')
+    return { link: await wrapPaymentLink({ growUrl: alternativeLink, title: buildInvoiceTitle(student, month, customDescription), image: previewImage, baseUrl, secret: linkSecret }) }
   }
 
   if (!webhookUrl) {

@@ -134,6 +134,9 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   const [mergeTarget, setMergeTarget] = useState('')
   const [mergeError, setMergeError] = useState(null)
   const [merging, setMerging] = useState(false)
+  const [alternativeLinkDraft, setAlternativeLinkDraft] = useState('')
+  const [alternativeLinkError, setAlternativeLinkError] = useState('')
+  const [alternativeLinkSaving, setAlternativeLinkSaving] = useState(false)
 
   if (previousCustom !== custom) {
     setPreviousCustom(custom)
@@ -158,7 +161,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   const inputs = linkInputs({ payerName: effectiveName, phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription, numberOfLessons: lessonCount })
   const linkUsable = isEntryUsable(linkEntry, roundedAmount, inputs)
   // Mint progress lives in App (prepareStatus), so it survives page switches.
-  const busy = batchState === 'loading'
+  const busy = batchState === 'loading' || alternativeLinkSaving
   const errorMessage = batchState?.error || null
   // Saved spellings that contradict each other are probably two students.
   const nameConflict = row.name_conflicts?.length > 0
@@ -331,6 +334,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   }
 
   const isExpanded = expandedRow === row.student
+  const alternativeLinkOpen = expandedRow === `alternative:${row.student}`
   const reviewOpen = expandedRow === `review:${row.student}`
   const toggleReview = () => setExpandedRow(reviewOpen ? null : `review:${row.student}`)
   const mergeOpen = expandedRow === `merge:${row.student}`
@@ -419,6 +423,27 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     if (nextFullName) updates.full_name = nextFullName
     await onCustomerDetailChange?.(row.student, updates)
     setExpandedRow(null)
+  }
+
+  const handleSaveAlternativeLink = async () => {
+    if (editLocked || busy || needsReview || nameConflict || needsDetails) return
+    const value = alternativeLinkDraft.trim()
+    if (!/^https:\/\/pay\.grow\.link\/[A-Za-z0-9~_-]{1,200}$/.test(value)) {
+      setAlternativeLinkError('יש להזין קישור תקין מ־https://pay.grow.link/')
+      return
+    }
+    setAlternativeLinkSaving(true)
+    onRowStatusChange?.(row.student, 'loading')
+    try {
+      const link = await requestPaymentLink(getAccessToken, { studentName: effectiveName, lessonStudent, phone, amount: roundedAmount, month, numberOfLessons: lessonCount, paymentProfile: details.payment_profile, invoiceDescription, previewImage, alternativeLink: value })
+      await onPaymentLinkChange?.(month, row.student, link, roundedAmount, inputs)
+      setExpandedRow(null)
+    } catch (err) {
+      setAlternativeLinkError(err.message ?? 'Failed to save the link. Try again.')
+    } finally {
+      onRowStatusChange?.(row.student, null)
+      setAlternativeLinkSaving(false)
+    }
   }
 
   const mintLink = async () => {
@@ -644,6 +669,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
           )}
         </td>
         <td className={styles.waCell}>
+          <button className={styles.alternativeLinkBtn} onClick={() => { setAlternativeLinkDraft(''); setAlternativeLinkError(''); setExpandedRow(alternativeLinkOpen ? null : `alternative:${row.student}`) }} disabled={editLocked || needsDetails || needsReview || nameConflict || busy} title="הזן קישור Grow חלופי לשליחה ב־WhatsApp">קישור חלופי</button>
           {nameConflict ? (
             <span className={`${styles.waChipMissing} ${styles.waChipStatic}`} title={`${CONFLICT_HINT} Saved as: ${[row.student, ...(row.aliases ?? [])].join(' / ')}`}>
               ⚠️ שני תלמידים?
@@ -672,6 +698,19 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
           )}
         </td>
       </tr>
+      {alternativeLinkOpen && (
+        <tr className={styles.expandRow}>
+          <td colSpan={7} className={styles.expandCell}>
+            <div className={styles.expandInner}>
+              <label className={styles.expandLabel} htmlFor={`alternative-link-${row.student}`}>קישור Grow חלופי:</label>
+              <input id={`alternative-link-${row.student}`} type="url" className={styles.phoneInput} style={{ width: 320 }} placeholder="https://..." value={alternativeLinkDraft} onChange={e => { setAlternativeLinkDraft(e.target.value); setAlternativeLinkError('') }} dir="ltr" />
+              <button className={styles.btnSavePhone} onClick={handleSaveAlternativeLink} disabled={editLocked || busy}>{alternativeLinkSaving ? '…' : 'שמור'}</button>
+              <button className={styles.btnCancelPhone} onClick={() => setExpandedRow(null)}>ביטול</button>
+              {alternativeLinkError && <span className={styles.phoneErrorMsg} role="alert">{alternativeLinkError}</span>}
+            </div>
+          </td>
+        </tr>
+      )}
       {isExpanded && (
         <tr className={styles.expandRow}>
           <td colSpan={7} className={styles.expandCell}>

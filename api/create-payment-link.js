@@ -25,7 +25,7 @@ export default async function handler(req, res) {
 
   const authHeader = req.headers.authorization || ''
   const accessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null
-  const { studentName, phone, amount, month, numberOfLessons, paymentProfile, invoiceDescription, lessonStudent, previewImage } = req.body ?? {}
+  const { studentName, phone, amount, month, numberOfLessons, paymentProfile, invoiceDescription, lessonStudent, previewImage, alternativeLink } = req.body ?? {}
 
   try {
     const result = await createPaymentLink({
@@ -39,6 +39,7 @@ export default async function handler(req, res) {
       invoiceDescription,
       lessonStudent,
       previewImage,
+      alternativeLink,
       allowedEmail: process.env.ALLOWED_EMAIL,
       clientId: process.env.VITE_GOOGLE_CLIENT_ID,
       webhookUrl: process.env.MAKE_WEBHOOK_URL,
