@@ -355,9 +355,9 @@ Load from Google Fonts in `index.html`:
   --md-text-hint:   #9aa0a6;   /* placeholder, disabled */
   --md-border:      #dadce0;   /* dividers, card borders, input borders */
   --md-hover:       #f1f3f4;   /* row hover, button hover */
-  --md-green:       #188038;   /* regular chip text + price-group header text */
+  --md-green:       #137333;   /* regular chip text + price-group header text */
   --md-green-tonal: #e6f4ea;   /* regular chip bg + price-group header bg */
-  --md-amber:       #e37400;   /* non-regular chip text + non-reg header text */
+  --md-amber:       #a35c00;   /* non-regular chip text + non-reg header text */
   --md-amber-tonal: #fef3e2;   /* non-regular chip bg + non-reg header bg */
   --md-red:         #c5221f;   /* destructive actions */
   --md-red-tonal:   #fce8e6;

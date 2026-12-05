@@ -16,6 +16,7 @@
 ### Changed
 - The calculator is now Bill this month, with a three-step header (Count lessons, Review & save, Send links) and one main button per step. Refresh payments moved to the Payments page; the Earlier balance and Payment status columns left the table, and Remaining is now Still owed.
 - Plainer billing words: Mark paid, Correct a payment, Link another calendar name, Check, Not billed yet.
+- Darker green and amber chip text, so every status chip reads at 4.5:1 contrast or better; nav icons are line icons instead of emoji.
 - Prepare payment links in batches with one Google identity check and prevent overlapping active requests for a student.
 - Export saved balances and payment status, or download a lesson-only estimate when billing is unavailable or unsaved.
 - Keep live collection disabled until the billing database and payment integration are configured and reviewed.
