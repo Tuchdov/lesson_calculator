@@ -155,7 +155,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   const nameOk = hasFullName(effectiveName)
   const needsDetails = !phone || !nameOk
   const invoiceDescription = invoiceTemplateFor(details, defaultInvoiceDescription)
-  const inputs = linkInputs({ payerName: effectiveName, phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription })
+  const inputs = linkInputs({ payerName: effectiveName, phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription, numberOfLessons: lessonCount })
   const linkUsable = isEntryUsable(linkEntry, roundedAmount, inputs)
   // Mint progress lives in App (prepareStatus), so it survives page switches.
   const busy = batchState === 'loading'
