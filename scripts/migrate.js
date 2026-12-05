@@ -12,6 +12,10 @@ export async function readMigrations() {
 }
 
 if (import.meta.url === new URL(process.argv[1], 'file:').href) {
+  if (!process.env.TURSO_DATABASE_URL) {
+    console.error('TURSO_DATABASE_URL is not set. Copy .env.example to .env.local and fill it in (docs/billing-setup.md, "Local database").')
+    process.exit(1)
+  }
   const db = createDatabase({ url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN })
   try {
     await migrate(db, await readMigrations())

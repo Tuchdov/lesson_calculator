@@ -1,5 +1,9 @@
 import { createDatabase, one, transaction } from '../src/api/db.js'
 
+if (!process.env.TURSO_DATABASE_URL) {
+  console.error('TURSO_DATABASE_URL is not set. Copy .env.example to .env.local and fill it in (docs/billing-setup.md, "Local database").')
+  process.exit(1)
+}
 const environment = process.env.GROW_ENVIRONMENT
 const merchant = process.env.GROW_MERCHANT_ID
 if (!['sandbox', 'production'].includes(environment) || !merchant) throw new Error('Set GROW_ENVIRONMENT and GROW_MERCHANT_ID first.')
