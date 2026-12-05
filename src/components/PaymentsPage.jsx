@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { COPY } from '../lib/copy.js'
 import { attentionCount, formatMoney, formatShekels, monthLabel, NEEDS_ACTION, previousMonth, summarizePayments, toAgorot } from '../lib/billing.js'
-import { MARK_PAID_EVIDENCE } from '../lib/payments.js'
-import { detailsFor, payerName } from '../lib/rowPricing.js'
+import { MARK_PAID_EVIDENCE, invoiceTemplateFor, linkInputs, usableBillingLink } from '../lib/payments.js'
+import { detailsFor, payerName, lessonStudentName } from '../lib/rowPricing.js'
 import { buildReminderMessage, buildWhatsAppUrl, validateIsraeliPhone } from '../lib/whatsapp.js'
 import { AttentionPanel } from './AttentionPanel.jsx'
 import { BillingActions } from './BillingActions.jsx'
@@ -53,7 +53,7 @@ function inFilter(filter, status) {
  *   customerDetails, onCustomerDetailChange and onNavigate.
  * @returns {import('react').ReactNode} The Payments page.
  */
-export function PaymentsPage({ billing, month, onMonthChange, customerDetails, onCustomerDetailChange, onNavigate }) {
+export function PaymentsPage({ billing, month, onMonthChange, customerDetails, onCustomerDetailChange, onNavigate, defaultInvoiceDescription }) {
   const [filter, setFilter] = useState('action')
   const [sort, setSort] = useState({ key: 'status', dir: 'ascending' })
   const [open, setOpen] = useState(null)
@@ -73,6 +73,7 @@ export function PaymentsPage({ billing, month, onMonthChange, customerDetails, o
 
   const summary = useMemo(() => summarizePayments(data?.students, month), [data, month])
   const notices = attentionCount(data)
+  const freshBilling = { ...billing, data }
   const paused = !!data && (data.mode !== 'live' || data.recovery)
   const anyBilled = !!data?.students.some(s => s.invoices.length)
 
@@ -96,7 +97,7 @@ export function PaymentsPage({ billing, month, onMonthChange, customerDetails, o
    */
   const openPanel = (id, mode, trigger) => {
     if (trigger) triggers.current.set(id, trigger)
-    setOpen(prev => prev?.id === id && prev.mode === mode ? null : { id, mode })
+    setOpen(prev => prev?.month === month && prev.id === id && prev.mode === mode ? null : { id, mode, month })
   }
   const closePanel = () => {
     const trigger = open && triggers.current.get(open.id)
@@ -108,7 +109,7 @@ export function PaymentsPage({ billing, month, onMonthChange, customerDetails, o
   // under All so the row is there whatever its status.
   const review = id => {
     setFilter('all')
-    setOpen({ id, mode: 'review' })
+    setOpen({ id, mode: 'review', month })
   }
 
   const counts = [
@@ -156,7 +157,8 @@ export function PaymentsPage({ billing, month, onMonthChange, customerDetails, o
           </div>
         )}
 
-        {showAttention && notices > 0 && <div id="attention"><AttentionPanel billing={billing} onReview={review} /></div>}
+        {billing.importError && <p role="status">{billing.importError}</p>}
+        {showAttention && notices > 0 && <div id="attention"><AttentionPanel billing={freshBilling} onReview={review} /></div>}
 
         {data && anyBilled && summary.unbilled > 0 && (
           <p className={styles.note}>
@@ -165,12 +167,13 @@ export function PaymentsPage({ billing, month, onMonthChange, customerDetails, o
           </p>
         )}
 
-        {data && !anyBilled ? (
+        {data && !anyBilled && (
           <div className={styles.empty}>
             <p>{P.emptyBilled}</p>
             <button type="button" className={styles.btnPrimary} onClick={() => onNavigate('calculator')}>{P.billMonth}</button>
           </div>
-        ) : (data || billing.loading) && (
+        )}
+        {(anyBilled || summary.rows.length > 0 || (!data && billing.loading)) && (
           <>
             <div className={styles.filters} role="group" aria-label="Filter students">
               {FILTERS.map(id => (
@@ -195,13 +198,14 @@ export function PaymentsPage({ billing, month, onMonthChange, customerDetails, o
                     <tr key={i} className={styles.skeletonRow}><td colSpan={4}>{i === 0 ? <span className={styles.srOnly}>{P.loading}</span> : null}<span className={styles.skeleton} /></td></tr>
                   )) : rows.map(row => (
                     <PaymentRow
-                      key={row.student.id}
+                      key={`${month}:${row.student.id}`}
                       row={row}
-                      billing={billing}
+                      billing={freshBilling}
                       paused={paused}
+                      defaultInvoiceDescription={defaultInvoiceDescription}
                       details={detailsFor(customerDetails, studentRow(row.student))}
                       onCustomerDetailChange={onCustomerDetailChange}
-                      open={open?.id === row.student.id ? open.mode : null}
+                      open={open?.month === month && open.id === row.student.id ? open.mode : null}
                       onOpen={openPanel}
                       onClose={closePanel}
                       onRecorded={setToast}
@@ -261,12 +265,17 @@ function SortHeader({ label, id, sort, onSort, className }) {
  *   onOpen, onClose and onRecorded.
  * @returns {import('react').ReactNode} The row and its panel.
  */
-function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, open, onOpen, onClose, onRecorded }) {
+function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, open, onOpen, onClose, onRecorded, defaultInvoiceDescription }) {
   const { student, status, detail } = row
   const panelRef = useRef(null)
-  const [message, setMessage] = useState(null)
   const panelId = `panel-${student.id}`
   const owes = student.remainingAgorot > 0
+  const stale = !!billing.error || billing.loading
+  const name = payerName(details, studentRow(student))
+  const inputs = linkInputs({ payerName: name, phone: details.phone, lessonStudent: lessonStudentName(studentRow(student)),
+    paymentProfile: details.payment_profile, invoiceDescription: invoiceTemplateFor(details, defaultInvoiceDescription) })
+  const link = stale || paused ? null : usableBillingLink(student.request, inputs)
+  const message = buildReminderMessage(name, formatShekels(student.remainingAgorot), link ?? undefined)
   const settled = status === 'paid' || status === 'not_billed'
 
   useEffect(() => {
@@ -275,13 +284,11 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
   }, [open])
 
   const remind = event => {
-    const text = buildReminderMessage(payerName(details, studentRow(student)), formatShekels(student.remainingAgorot), student.request?.link ?? undefined)
-    const win = window.open(buildWhatsAppUrl(details.phone, text), '_blank')
+    const win = window.open(buildWhatsAppUrl(details.phone, message), '_blank')
     if (win) {
       win.opener = null
       return
     }
-    setMessage(text)
     onOpen(student.id, 'remind', event.currentTarget)
   }
 
@@ -297,9 +304,9 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
   else if (owes) {
     actions = <>
       {details.phone
-        ? <button type="button" className={styles.btnRowSecondary} onClick={remind} disabled={paused}>{pausedLabel(P.remind)}</button>
+        ? <button type="button" className={styles.btnRowSecondary} onClick={remind} disabled={paused || stale}>{pausedLabel(P.remind)}</button>
         : action('phone', P.addPhone)}
-      {action('pay', pausedLabel(P.markPaid), { primary: true, disabled: paused })}
+      {action('pay', pausedLabel(P.markPaid), { primary: true, disabled: paused || stale })}
     </>
   } else if (status === 'paid') actions = action('history', P.history)
 
@@ -308,7 +315,7 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
       <tr className={`${styles.row} ${settled ? styles.muted : ''}`}>
         <td><bdi dir="auto" className={styles.name}>{student.name}</bdi></td>
         <td className={styles.num}>{owes ? <bdi>₪{formatShekels(student.remainingAgorot)}</bdi> : '—'}</td>
-        <td><span className={styles.statusCell}><StatusChip status={status} />{detail && <span className={styles.detail}>{detail}</span>}</span></td>
+        <td><span className={styles.statusCell}><StatusChip status={status} />{detail && <span className={styles.detail}>{!link && detail === COPY.detail.linkReady ? COPY.detail.noLink : detail}</span>}</span></td>
         <td className={styles.actionCol}><span className={styles.actions}>{actions}</span></td>
       </tr>
       {open && (
@@ -316,7 +323,7 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
           <td colSpan={4}>
             <div id={panelId} ref={panelRef} className={styles.panel} onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }}>
               {open === 'pay' && <MarkPaidForm student={student} billing={billing} onDone={onClose} onRecorded={onRecorded} onMore={() => onOpen(student.id, 'review')} />}
-              {open === 'remind' && message && <RemindFallback message={message} onClose={onClose} />}
+              {open === 'remind' && <RemindFallback key={message} message={message} onClose={onClose} paused={stale || paused} />}
               {open === 'phone' && <PhoneForm student={student} onSave={onCustomerDetailChange} onDone={onClose} />}
               {open === 'review' && <BillingActions student={student} billing={billing} previewCharge={student.currentAgorot} defaultOpen />}
               {open === 'history' && <History student={student} onMore={() => onOpen(student.id, 'review')} />}
@@ -340,14 +347,17 @@ function MarkPaidForm({ student, billing, onDone, onRecorded, onMore }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   // One ID per open form, so a retried submit can't record the payment twice.
-  const [actionId] = useState(() => crypto.randomUUID())
+  const [reviewed, setReviewed] = useState(() => ({ revision: student.revision, actionId: crypto.randomUUID() }))
+  const [refused, setRefused] = useState(false)
+  const changed = refused || reviewed.revision !== student.revision
+  const stale = billing.loading || !!billing.error
   let amountAgorot = null
   try { amountAgorot = toAgorot(amount) } catch { /* shown on submit */ }
   const label = amountAgorot ? formatShekels(amountAgorot) : '…'
 
   const submit = async event => {
     event.preventDefault()
-    if (busy) return
+    if (busy || stale || changed) return
     setError(null)
     let value
     try {
@@ -356,11 +366,12 @@ function MarkPaidForm({ student, billing, onDone, onRecorded, onMore }) {
     } catch (err) { setError(err.message); return }
     setBusy(true)
     try {
-      await billing.action('recordManual', { studentId: student.id, revision: student.revision, actionId, amountAgorot: value, source, evidence: MARK_PAID_EVIDENCE })
+      await billing.action('recordManual', { studentId: student.id, revision: reviewed.revision, actionId: reviewed.actionId, amountAgorot: value, source, evidence: MARK_PAID_EVIDENCE })
       onRecorded({ text: P.recorded(formatShekels(value), COPY.source[source], student.name), studentId: student.id })
       onDone()
     } catch (err) {
       if (err.status === 409) {
+        setRefused(true)
         await billing.refresh()
         setError(P.balanceChanged)
       } else setError(err.message)
@@ -376,10 +387,16 @@ function MarkPaidForm({ student, billing, onDone, onRecorded, onMore }) {
       </fieldset>
       <label className={styles.field}>{P.amount} <input type="number" min="0" step="0.01" value={amount} onChange={e => setAmount(e.target.value)} disabled={busy} required /></label>
       <div className={styles.formActions}>
-        <button type="submit" className={styles.btnRow} disabled={busy}>{busy ? P.saving : P.record(label)}</button>
+        <button type="submit" className={styles.btnRow} disabled={busy || stale || changed}>{busy ? P.saving : P.record(label)}</button>
         <button type="button" className={styles.textBtn} onClick={onDone} disabled={busy}>{P.cancel}</button>
         <button type="button" className={`${styles.textBtn} ${styles.more}`} onClick={onMore} disabled={busy}>{P.moreActions} ▸</button>
       </div>
+      {changed && <p role="status">Current balance: ₪{formatShekels(student.remainingAgorot)}. <button type="button" disabled={stale || busy} onClick={() => {
+        setAmount(formatMoney(student.remainingAgorot))
+        setReviewed({ revision: student.revision, actionId: crypto.randomUUID() })
+        setRefused(false)
+        setError(null)
+      }}>Review new amount</button></p>}
       {error && <p className={styles.formError} role="alert">{error}</p>}
     </form>
   )
@@ -390,18 +407,26 @@ function MarkPaidForm({ student, billing, onDone, onRecorded, onMore }) {
  * @param {object} props message and onClose.
  * @returns {import('react').ReactNode} The fallback.
  */
-function RemindFallback({ message, onClose }) {
+function RemindFallback({ message, onClose, paused }) {
   const [copied, setCopied] = useState(false)
+  const [copyError, setCopyError] = useState(false)
   const copy = async () => {
-    await navigator.clipboard?.writeText(message)
-    setCopied(true)
+    setCopyError(false)
+    setCopied(false)
+    try {
+      await navigator.clipboard.writeText(message)
+      setCopied(true)
+    } catch {
+      setCopyError(true)
+    }
   }
   return (
     <div className={styles.form}>
       <p>{P.whatsappBlocked}</p>
       <textarea className={styles.message} readOnly value={message} rows={4} dir="auto" />
       <div className={styles.formActions}>
-        <button type="button" className={styles.btnRow} onClick={copy}>{copied ? P.copied : P.copy}</button>
+        <button type="button" className={styles.btnRow} onClick={copy} disabled={paused}>{copied ? P.copied : P.copy}</button>
+        {copyError && <span role="status">Copy failed. Select and copy the reminder text.</span>}
         <button type="button" className={styles.textBtn} onClick={onClose}>{P.cancel}</button>
       </div>
     </div>

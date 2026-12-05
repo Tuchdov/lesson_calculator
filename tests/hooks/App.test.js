@@ -17,7 +17,10 @@ vi.mock('../../src/hooks/useAuth.js', () => ({
   useAuth: () => ({ accessToken: 'token', userEmail: auth.userEmail, signIn() {}, signOut() {}, error: null, getValidAccessToken: async () => 'token' }),
 }))
 vi.mock('../../src/hooks/useUserSettings.js', () => ({
-  useUserSettings: () => ({ settings: userSettings.settings, choices: userSettings.choices, saveSettings: (...args) => userSettings.saveSettings?.(...args), isReady: true }),
+  useUserSettings: () => ({ settings: userSettings.settings, choices: userSettings.choices, saveInvoiceChoice: async choice => {
+    if (userSettings.choices) await setRemoteChoice(async () => 'token', auth.userEmail, choice)
+    return choice
+  }, saveSettings: (...args) => userSettings.saveSettings?.(...args), isReady: true }),
 }))
 vi.mock('../../src/lib/settingsClient.js', () => ({ setRemoteChoice: vi.fn(async () => ({ saved: true })) }))
 vi.mock('../../src/hooks/useCalendarData.js', () => ({

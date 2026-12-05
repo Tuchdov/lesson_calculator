@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react'
+import { unitAgorot } from '../lib/invoicePrices.js'
+import { useMemo, useRef, useState } from 'react'
 import { useBilling } from '../hooks/useBilling.js'
 import { EditableTable } from './EditableTable.jsx'
-import { resolveRowPrices, effectiveStudentType, computeRowAmount, detailsFor, billedLessonCount, payerName, lessonStudentName, applyLessonOverride, splitExcluded } from '../lib/rowPricing.js'
+import { resolveRowPrices, effectiveStudentType, computeRowAmount, reviewResolution, detailsFor, billedLessonCount, payerName, lessonStudentName, applyLessonOverride, splitExcluded } from '../lib/rowPricing.js'
 import { safeBillingCsvBytes, safeTotalsCsvBytes, downloadBlob } from '../lib/csvExport.js'
 import { invoiceRecord, invoiceRecordNames, invoiceKey, isValidAmount, hasFullName, linkInputs, invoiceTemplateFor } from '../lib/payments.js'
 import { billingStatus, formatMoney, normalizeAlias } from '../lib/billing.js'
+import { sha256Hex } from '../lib/userSettings.js'
 import { billingRequest, paymentInput } from '../lib/billingClient.js'
 import { rowNeedsRecalc, DEFAULT_LESSON_KEYWORDS, DEFAULT_CANCELLED_KEYWORDS, DEFAULT_PAID_CANCELLATION_PHRASES, DEFAULT_MAKEUP_PHRASES } from '../lib/calendarPayments.js'
 import { requestPaymentLinks } from '../lib/paymentLinkClient.js'
@@ -68,7 +70,7 @@ function csvStatus(row, unresolved, adjusted, discounted) {
  * @param {object} props Calendar state, pricing/override stores, and their change callbacks.
  * @returns {import('react').ReactNode} The calculator page.
  */
-export function CalculatorPage({ userEmail, getAccessToken, config, calendar, month, onMonthChange, customPrices, onCustomPriceChange, customerDetails, onCustomerDetailChange, defaultMessage, defaultInvoiceDescription, previewImage, amountOverrides, onAmountOverrideChange, lessonOverrides, onLessonOverrideChange, excludedStudents, onExcludedStudentChange, tierOverrides, onTierOverrideChange, reviewResolutions, onReviewResolutionChange, preparing, onPreparingChange, prepareStatus, onPrepareStatusChange, onMergeStudents, onUnmergeStudent }) {
+export function CalculatorPage({ userEmail, getAccessToken, config, calendar, month, onMonthChange, customPrices, onCustomPriceChange, customerDetails, onCustomerDetailChange, defaultMessage, defaultInvoiceDescription, previewImage, amountOverrides, onAmountOverrideChange, lessonOverrides, onLessonOverrideChange, excludedStudents, onExcludedStudentChange, tierOverrides, onTierOverrideChange, reviewResolutions, onReviewResolutionChange, preparing, onPreparingChange, prepareStatus, onPrepareStatusChange, onMergeStudents, onUnmergeStudent, choiceConflicts = [], priceReview, onAcknowledgePrices }) {
   const { rows: calendarRows, summary, loading, error, calculate, calculatedWith } = calendar
   // The calendar's students, less the ones left out of this month. Lesson
   // counts the teacher changed for this month replace the calendar's before
@@ -86,6 +88,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
   const billing = useBilling(getAccessToken, userEmail, shownMonth)
   const [actionError, setActionError] = useState(null)
   const [saving, setSaving] = useState(false)
+  const invoiceRun = useRef(null)
   // Link progress is owned by App so leaving the page mid-run keeps it
   // visible. It is keyed by month too, so an error from one month never shows
   // on another's table.
@@ -94,15 +97,15 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
   const handleRun = () => { setActionError(null); calculate(month) }
 
   // Left out of this month only: everything saved for the student stays.
-  const handleRemoveRow = row => onExcludedStudentChange?.(calcMonth, row.student, true)
+  const handleRemoveRow = row => onExcludedStudentChange?.(shownMonth, row.student, true)
   // Cleared under every spelling, so an older one can't keep it hidden.
   // A failed save leaves the student removed, so the chip stays for a retry.
   const [restoreError, setRestoreError] = useState(null)
   const handleRestoreRow = async row => {
     setRestoreError(null)
     try {
-      for (const name of new Set([row.student, ...invoiceRecordNames(excludedStudents, calcMonth, row)])) {
-        await onExcludedStudentChange?.(calcMonth, name, false)
+      for (const name of new Set([row.student, ...invoiceRecordNames(excludedStudents, shownMonth, row)])) {
+        await onExcludedStudentChange?.(shownMonth, name, false)
       }
     } catch (err) {
       setRestoreError(`Couldn't add ${row.student} back: ${err.message || 'failed to save'}. Try again.`)
@@ -148,7 +151,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
     const source = findStudent(from)
     if (!billing.data || !target || source?.id === target.id) return
     if (source) {
-      setMergeNotice({ text: `${from} has its own saved billing (₪${formatMoney(source.remainingAgorot)} still owed). It stays separate: record it on ${into} under Manage payments → Record reviewed opening balance if it should move.` })
+      setMergeNotice({ text: `${from} has its own saved billing (₪${formatMoney(source.remainingAgorot)} still owed). Review ${from} and ${into} separately in Payments. The merge applies to future lesson calculations.` })
       return
     }
     try {
@@ -184,17 +187,25 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
   // month, which keeps them out of the table (their balance stays saved).
   const tableRows = (rows ?? []).map(row => ({ ...row, billingStudent: findStudent(row.student) }))
   const removedIds = new Set(removedRows.map(row => findStudent(row.student)?.id).filter(Boolean))
+  const removed = [...removedRows]
+  const shownStudents = new Set(tableRows.map(row => row.billingStudent?.id))
+  const excludedNames = new Set(Object.keys(excludedStudents ?? {}).filter(key => key.startsWith(`${shownMonth}:`) && excludedStudents[key])
+    .map(key => normalizeAlias(key.slice(8))))
   for (const student of billing.data?.students ?? []) {
-    if (!removedIds.has(student.id) && !tableRows.some(r => r.billingStudent?.id === student.id) && (student.invoices.length || student.legacy.length) && (student.remainingAgorot || student.currentVersion || student.pending.length || student.hold || student.request)) {
-      tableRows.push({ student: student.name, student_type: 'non_regular', lessons_60: 0, lessons_45: 0, lessons_30: 0, billing_only: true, billingStudent: student })
-    }
+    if (shownStudents.has(student.id) || removedIds.has(student.id)) continue
+    if (!(student.remainingAgorot || student.currentVersion || student.pending.length || student.hold || student.request)) continue
+    const row = { student: student.name, aliases: student.aliases, student_type: 'non_regular', lessons_60: 0, lessons_45: 0, lessons_30: 0, billing_only: true, billingStudent: student }
+    if ([student.name, ...student.aliases].some(name => excludedNames.has(normalizeAlias(name)))) removed.push(row)
+    else tableRows.push(row)
   }
   const saved = row => {
     const student = row.billingStudent
     return !!student && (student.currentVersion !== null ? student.currentAgorot === agorot(rowAmount(row)) : row.billing_only)
   }
   const aliasesConflict = tableRows.some((row, index) => row.billingStudent && tableRows.some((other, j) => j !== index && row.billingStudent.id === other.billingStudent?.id))
-  const canCollect = row => !aliasesConflict && !stale && saved(row) && billing.data?.mode === 'live' && !billing.data.recovery && !billing.loading && !row.billingStudent.hold && !row.billingStudent.pending.length && row.billingStudent.remainingAgorot > 0
+  const priceReviewNeeded = priceReview && !priceReview.reviewed
+  const choicesNeedReview = choiceConflicts.some(conflict => conflict.month === shownMonth)
+  const canCollect = row => !priceReviewNeeded && !choicesNeedReview && !aliasesConflict && !stale && saved(row) && billing.data?.mode === 'live' && !billing.data.recovery && !billing.loading && !billing.error && !row.billingStudent.hold && !row.billingStudent.pending.length && row.billingStudent.remainingAgorot > 0
 
   /**
    * Everything besides the amount that shapes a row's link, as sent to the
@@ -217,36 +228,84 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
     try {
       const input = await paymentInput(userEmail, student, shownMonth, link)
       const result = await billingRequest(getAccessToken, '/api/create-payment-link', input, { owner: userEmail })
-      if (result.state !== 'ready' || !result.link) throw new Error('The payment request is unresolved. Review it in Grow before preparing another.')
+      if (result.state !== 'ready' || !result.link) throw new Error(result.error || 'The payment request is unresolved. Review it in Grow before preparing another.')
     } finally { await billing.refresh() }
   }
 
   // Saving issues the month's invoices, so the amounts must be final: no open
   // review items, no name conflicts, and a calculation that is up to date.
-  const saveBlocked = stale ? 'Press Calculate again first' : needsReview > 0 ? 'Resolve the review items first' : nameConflicts ? 'Resolve the name conflicts first' : null
+  const changedCharges = !priceReviewNeeded ? [] : priced.flatMap(({ row, amount, override }) => {
+    if (override != null) return []
+    const type = effectiveStudentType(row, tierOverrides, shownMonth)
+    const oldPrices = resolveRowPrices(row.student, type === 'regular', {
+      prices: priceReview.original.default_prices?.regular ? priceReview.original.default_prices : config?.prices,
+    }, priceReview.original.custom_prices?.[row.student])
+    const lessons = ['60', '45', '30'].reduce((total, duration) => total + row[`lessons_${duration}`] * Number(oldPrices[duration]), 0)
+    const extra = (row.review_items ?? []).reduce((total, item) => {
+      const answer = reviewResolution(item, reviewResolutions, shownMonth, row)
+      if (answer?.mode === 'fixed') return total + (Number(answer.amount) || 0)
+      if (answer?.mode === 'base') {
+        const duration = ['60', '45', '30'].find(value => item.minutes >= Number(value))
+        return total + (duration ? Number(oldPrices[duration]) : 0)
+      }
+      if (answer?.mode === 'prorata') return total + Math.round(Math.max(item.minutes ?? 0, 0) / 60 * Number(oldPrices['60']) * 100) / 100
+      return total
+    }, 0)
+    const before = Math.ceil(Math.round((Math.round(lessons * 100) / 100 + extra) * 100) / 100)
+    return Number.isFinite(before) && before !== amount ? [{ student: row.student, before, after: amount }] : []
+  })
+  const saveBlocked = priceReviewNeeded ? 'Review the imported price changes first' : choicesNeedReview ? 'Review conflicting monthly choices first' : stale ? 'Press Calculate again first' : needsReview > 0 ? 'Resolve the review items first' : nameConflicts || aliasesConflict ? 'Resolve the name conflicts first' : null
   const handleSaveMonth = async () => {
-    if (!rows?.length || saving || preparing || saveBlocked || billing.loading || !billing.data) return
+    if (!rows?.length || saving || preparing || saveBlocked || billing.loading || billing.error || !billing.data) return
     setSaving(true)
     setActionError(null)
     try {
       const entries = priced.map(({ row, prices, override, amount }) => {
         const chargeAgorot = agorot(amount)
         const lessons = Object.fromEntries(['60', '45', '30'].map(d => [d, row[`lessons_${d}`]]))
-        const priceAgorot = Object.fromEntries(['60', '45', '30'].map(d => [d, agorot(prices[d])]))
+        const priceAgorot = Object.fromEntries(['60', '45', '30'].map(d => [d, unitAgorot(prices[d])]))
         const lessonAgorot = ['60', '45', '30'].reduce((n, d) => n + lessons[d] * priceAgorot[d], 0)
         return {
-          student: row.student, chargeAgorot, version: findStudent(row.student)?.currentVersion ?? null,
+          student: row.student, studentId: findStudent(row.student)?.id ?? null, chargeAgorot, version: findStudent(row.student)?.currentVersion ?? null,
           calculation: override != null
             ? { lessons, prices: priceAgorot, overrideAgorot: chargeAgorot }
             : { lessons, prices: priceAgorot, extraAgorot: chargeAgorot - lessonAgorot },
         }
       })
-      await billing.action('saveMonth', { entries })
-    } catch (err) { setActionError(err.message) } finally { setSaving(false) }
+      const identity = entries.map(({ student, chargeAgorot, calculation }) => [student, chargeAgorot, calculation])
+      const signature = JSON.stringify([shownMonth, identity])
+      const names = new Set(entries.map(entry => normalizeAlias(entry.student)))
+      const ids = entries.map(entry => entry.studentId).filter(Boolean)
+      if (names.size !== entries.length || new Set(ids).size !== ids.length) throw new Error('Resolve duplicate student names before saving invoices.')
+      const previous = invoiceRun.current?.signature === signature ? invoiceRun.current : null
+      const run = { signature, committed: previous?.committed ?? 0, pending: previous?.pending ?? null }
+      invoiceRun.current = run
+      for (let offset = run.committed; offset < entries.length; offset += 100) {
+        const batch = entries.slice(offset, offset + 100)
+        const operation = run.pending ?? { batchId: await sha256Hex(JSON.stringify([userEmail, shownMonth, batch])), entries: batch }
+        run.pending = operation
+        try {
+          const reply = await billing.action('saveMonth', operation)
+          if (reply?.savedBatchId !== operation.batchId) throw new Error('The invoice save could not be verified. Retry this batch.')
+        } catch (error) {
+          if (error.status >= 400 && error.status < 500 && !error.retryable) {
+            run.pending = null
+            await billing.refresh()
+          }
+          throw error
+        }
+        run.pending = null
+        run.committed = Math.min(offset + 100, entries.length)
+      }
+      invoiceRun.current = null
+    } catch (err) {
+      const committed = invoiceRun.current?.committed
+      setActionError(committed ? `${committed} invoices saved. ${err.message}` : err.message)
+    } finally { setSaving(false) }
   }
 
   const handlePrepareAll = async () => {
-    if (!rows?.length || preparing || saving || stale) return
+    if (preparing || saving || stale) return
     const eligible = tableRows
       .filter(row => {
         const p = pricedByStudent.get(row.student)
@@ -339,7 +398,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
           {loading ? 'Loading…' : 'Calculate'}
         </button>
         {rows?.length > 0 && (
-          <button className={buttonClass(2)} onClick={handleSaveMonth} disabled={saving || preparing || !!saveBlocked || billing.loading || !billing.data} title={saveBlocked ?? undefined}>
+          <button className={buttonClass(2)} onClick={handleSaveMonth} disabled={saving || preparing || !!saveBlocked || billing.loading || billing.error || !billing.data} title={saveBlocked ?? undefined}>
             {saving ? 'Saving…' : currentChargesSaved ? 'Month saved' : 'Save month'}
           </button>
         )}
@@ -358,7 +417,16 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
         )}
       </div>
 
+      {priceReviewNeeded && <section className={styles.staleNote} aria-label="Imported price changes">
+        <p>Review the rounded prices and their effect on {shownMonth} before issuing charges.</p>
+        <ul>{priceReview.changes.map(({ path, from, to }) => <li key={path.join('/')}>{path.slice(1).join(' · ')}: ₪{from} → ₪{to}</li>)}</ul>
+        {summary && !stale && !loading && !error ? <>
+          {changedCharges.length ? <ul>{changedCharges.map(({ student, before, after }) => <li key={student}>{student}: ₪{before} → ₪{after}</li>)}</ul> : <p>No calculated charges changed this month.</p>}
+          <button type="button" onClick={() => onAcknowledgePrices?.().catch(err => setActionError(err.message))}>Confirm reviewed prices</button>
+        </> : <p>Calculate the month to compare its charges.</p>}
+      </section>}
       {(error || actionError || billing.error) && <div className={styles.error} role="alert">{error || actionError || billing.error}</div>}
+      {billing.importError && <p role="status">{billing.importError}</p>}
       {mergeNotice && <p className={styles.staleNote} role="status">
         {mergeNotice.text}
         {mergeNotice.unlink && <> <button type="button" onClick={() => handleUnlinkAlias(mergeNotice.unlink)}>Unlink from billing</button></>}
@@ -389,10 +457,10 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
         </div>
       )}
 
-      {removedRows.length > 0 && (
+      {removed.length > 0 && (
         <div className={styles.removedNote}>
-          <span>Removed from {calcMonth}:</span>
-          {removedRows.map(row => (
+          <span>Removed from {shownMonth}:</span>
+          {removed.map(row => (
             <button key={row.student} className={styles.removedChip} onClick={() => handleRestoreRow(row)} disabled={stale} title={stale ? 'Press Calculate again first' : 'Add back to this month'}>
               {row.student} ↺
             </button>
@@ -420,7 +488,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
           onTierOverrideChange={onTierOverrideChange}
           lessonOverrides={lessonOverrides}
           onLessonOverrideChange={onLessonOverrideChange}
-          billing={{ ...billing, prepare, aliasesConflict, rowLink }}
+          billing={{ ...billing, prepare, aliasesConflict, collectionBlocked: priceReviewNeeded || choicesNeedReview, rowLink }}
           prepareStatus={Object.fromEntries(tableRows.map(r => [r.student, prepareStatus?.[invoiceKey(shownMonth, r.student)]]))}
           onRowStatusChange={setRowStatus}
           sendBlocked={stale}
@@ -432,7 +500,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
         />
       )}
 
-      {rows?.length === 0 && !removedRows.length && !loading && (
+      {rows?.length === 0 && !removed.length && !loading && (
         <div className={styles.empty}>No lessons found for {shownMonth}. Any saved outstanding balances are shown above.</div>
       )}
     </div>

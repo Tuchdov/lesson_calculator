@@ -1,5 +1,5 @@
+import { chooseSettingsValue, equalSettingsValue, rebaseSettings } from '../lib/settingsEdits.js'
 import { useState, useEffect, useRef } from 'react'
-import { STALE_SAVE_MESSAGE } from '../hooks/useUserSettings.js'
 import { validateIsraeliPhone } from '../lib/whatsapp.js'
 import { PAYMENT_PROFILES, DEFAULT_PAYMENT_PROFILE, isValidPaymentProfile, fitsInvoiceLimit, MAX_INVOICE_DESCRIPTION } from '../lib/payments.js'
 import { DURATION_LABELS, TYPES, TYPE_LABEL } from '../lib/priceConstants.js'
@@ -99,6 +99,9 @@ export function CustomPricesPage({ settings, onSave, availableStudents = [], onD
   const [newStudent, setNewStudent] = useState('')
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const submitting = useRef(false)
+  const base = useRef(settings)
   const [importOpen, setImportOpen] = useState(false)
   // Students removed this session, with what their card held: everything
   // saved under that spelling (phone included) is deleted on save, so removing
@@ -112,18 +115,14 @@ export function CustomPricesPage({ settings, onSave, availableStudents = [], onD
   // holds a mix of numbers (from the initial settings clone) and raw input
   // strings (from edits), so comparing against a re-parsed payload would
   // always look dirty. Comparing state-to-itself over time avoids that.
-  const lastSavedRef = useRef({
+  const [lastSaved, setLastSaved] = useState(() => ({
     customPrices: deepClone(settings?.custom_prices ?? {}),
     phones: initialPhones(settings),
     extras: initialExtras(settings),
-  })
+  }))
 
-  useEffect(() => {
-    const dirty = JSON.stringify(customPrices) !== JSON.stringify(lastSavedRef.current.customPrices)
-      || JSON.stringify(phones) !== JSON.stringify(lastSavedRef.current.phones)
-      || JSON.stringify(extras) !== JSON.stringify(lastSavedRef.current.extras)
-    onDirtyChange(dirty)
-  }, [customPrices, phones, extras, onDirtyChange])
+  const dirty = !equalSettingsValue({ customPrices, phones, extras }, lastSaved)
+  useEffect(() => { onDirtyChange(dirty) }, [dirty, onDirtyChange])
 
   const handleAdd = () => {
     const name = newStudent.trim()
@@ -199,6 +198,7 @@ export function CustomPricesPage({ settings, onSave, availableStudents = [], onD
   }
 
   const handleSave = async () => {
+    if (submitting.current) return
     const errors = {}
     for (const student of students) {
       const ph = (phones[student] ?? '').trim()
@@ -255,7 +255,7 @@ export function CustomPricesPage({ settings, onSave, availableStudents = [], onD
       }
     }
 
-    const updatedCustomerDetails = { ...(settings?.customer_details ?? {}) }
+    const updatedCustomerDetails = { ...(base.current?.customer_details ?? {}) }
     for (const student of Object.keys(removed)) {
       if (!students.includes(student)) delete updatedCustomerDetails[student]
     }
@@ -279,20 +279,35 @@ export function CustomPricesPage({ settings, onSave, availableStudents = [], onD
       else delete updatedCustomerDetails[student]
     }
 
+    const draft = { ...base.current, custom_prices: cleaned, customer_details: updatedCustomerDetails }
+    submitting.current = true
+    setSaving(true)
     try {
-      await onSave({ ...settings, custom_prices: cleaned, customer_details: updatedCustomerDetails })
-      lastSavedRef.current = { customPrices: deepClone(customPrices), phones: deepClone(phones), extras: deepClone(extras) }
-      setRemoved({})
-      onDirtyChange(false)
-      setSaved(true)
+      const result = await onSave(draft, { base: base.current, choose: chooseSettingsValue })
+      const savedDoc = result?.doc ?? draft
+      const changedPrices = !equalSettingsValue(savedDoc.custom_prices, draft.custom_prices)
+      const changedContacts = !equalSettingsValue(savedDoc.customer_details, draft.customer_details)
+      const committed = {
+        customPrices: changedPrices ? savedDoc.custom_prices ?? {} : customPrices,
+        phones: changedContacts ? initialPhones(savedDoc) : phones,
+        extras: changedContacts ? initialExtras(savedDoc) : extras,
+      }
+      if (changedPrices) setCustomPrices(current => rebaseSettings(customPrices, committed.customPrices, current, () => true))
+      if (changedContacts) {
+        setPhones(current => rebaseSettings(phones, committed.phones, current, () => true))
+        setExtras(current => rebaseSettings(extras, committed.extras, current, () => true))
+      }
+      base.current = savedDoc
+      setLastSaved(committed)
+      setRemoved(current => current === removed ? {} : current)
+      setSaved(result?.queued ? 'Saved on this browser. Waiting to sync.' : 'Saved!')
       setSaveError(null)
     } catch (err) {
       setSaved(false)
-      setSaveError(
-        err?.name === 'QuotaExceededError'
-          ? "Couldn't save — storage is full."
-          : err?.message === STALE_SAVE_MESSAGE ? err.message : "Couldn't save — please try again."
-      )
+      setSaveError(err?.name === 'QuotaExceededError' ? "Couldn't save — storage is full." : err?.message || "Couldn't save — please try again.")
+    } finally {
+      submitting.current = false
+      setSaving(false)
     }
   }
 
@@ -515,8 +530,8 @@ export function CustomPricesPage({ settings, onSave, availableStudents = [], onD
       {(students.length > 0 || Object.keys(removed).length > 0) && (
         <div className={styles.footer}>
           {saveError && <span className={styles.saveErrorMsg} role="alert">{saveError}</span>}
-          {saved && !saveError && <span className={styles.savedMsg}>Saved!</span>}
-          <button className={styles.btnPrimary} onClick={handleSave}>Save all</button>
+          {saved && !dirty && !saveError && <span className={styles.savedMsg}>{saved}</span>}
+          <button className={styles.btnPrimary} onClick={handleSave} disabled={saving}>Save all</button>
         </div>
       )}
     </div>

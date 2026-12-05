@@ -14,3 +14,14 @@ test('aborting while refreshing a token prevents the old account request from be
   await assert.rejects(request, { name: 'AbortError' })
   assert.equal(calls, 0)
 })
+
+test('link request identity is stable with denied storage and honors an older stored ID', async () => {
+  const { durableRequestId } = await import('../../src/lib/billingClient.js')
+  const input = { studentId: '123', revision: 4, amount: 1200 }
+  const blocked = { getItem() { throw new Error('storage denied') } }
+  const owner = 'fixture@example.com'
+  const key = await durableRequestId(owner, input, blocked)
+  assert.equal(key, await durableRequestId(owner, { amount: 1200, revision: 4, studentId: '123' }, blocked))
+  assert.notEqual(key, await durableRequestId(owner, { ...input, revision: 5 }, blocked))
+  assert.equal(await durableRequestId(owner, input, { getItem: () => 'legacy-request-id' }), 'legacy-request-id')
+})

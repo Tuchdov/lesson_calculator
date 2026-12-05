@@ -1,12 +1,11 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react'
 import { useAuth } from './hooks/useAuth.js'
 import { useUserSettings } from './hooks/useUserSettings.js'
 import { useCalendarData } from './hooks/useCalendarData.js'
 import { useBilling } from './hooks/useBilling.js'
 import { normalizeStudentName, currentMonthKey, addStudentMerge, removeStudentMerge } from './lib/calendarPayments.js'
 import { loadCalculation, saveCalculation } from './lib/calculationStore.js'
-import { loadAmountOverrides, loadLessonOverrides, loadReviewResolutions, loadTierOverrides, loadExcludedStudents, choicesToMaps, mapsToChoices, cacheChoices, saveChoice } from './lib/payments.js'
-import { setRemoteChoice } from './lib/settingsClient.js'
+import { loadAmountOverrides, loadLessonOverrides, loadReviewResolutions, loadTierOverrides, loadExcludedStudents, choicesToMaps, mapsToChoices } from './lib/payments.js'
 import { attentionCount } from './lib/billing.js'
 import { AuthScreen } from './components/AuthScreen.jsx'
 import { Sidebar } from './components/Sidebar.jsx'
@@ -24,7 +23,13 @@ import styles from './App.module.css'
  */
 export default function App() {
   const { accessToken, userEmail, signIn, signOut, error: authError, getValidAccessToken } = useAuth()
-  const { settings, saveSettings, isReady, choices, localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice } = useUserSettings(userEmail, getValidAccessToken)
+  const { settings, saveSettings, isReady, choices, saveInvoiceChoice, choiceConflicts = [], resolveChoice,
+    localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice, retrySync, priceReview, acknowledgePrices } = useUserSettings(userEmail, getValidAccessToken)
+  const accountSession = useRef(null)
+  useLayoutEffect(() => {
+    accountSession.current = { userEmail }
+    return () => { accountSession.current = null }
+  }, [userEmail])
   const [choosing, setChoosing] = useState(false)
   const [chooseError, setChooseError] = useState(null)
   const [page, setPage] = useState('payments')
@@ -60,6 +65,7 @@ export default function App() {
     if (dirty && !window.confirm('You have unsaved changes on this page. Discard them?')) return
     setDirty(false)
     setPage(nextPage)
+    if (nextPage === 'payments') void payments.refresh()
   }
 
   useEffect(() => {
@@ -99,19 +105,17 @@ export default function App() {
   // null when the server can't be reached.
   useEffect(() => {
     if (!userEmail || !choices) return
-    let current = true
     const maps = choicesToMaps(choices)
-    cacheChoices(userEmail, maps)
-      .catch(err => console.error('Failed to cache invoice choices:', err))
-      .then(() => {
-        if (!current) return
-        choicesSynced.current = true
-        setAmountOverrides(maps.amount)
-        setLessonOverrides(maps.lesson)
-        setTierOverrides(maps.tier)
-        setReviewResolutions(maps.review)
-        setExcludedStudents(maps.excluded)
-      })
+    choicesSynced.current = true
+    let current = true
+    queueMicrotask(() => {
+      if (!current) return
+      setAmountOverrides(maps.amount)
+      setLessonOverrides(maps.lesson)
+      setTierOverrides(maps.tier)
+      setReviewResolutions(maps.review)
+      setExcludedStudents(maps.excluded)
+    })
     return () => { current = false }
   }, [userEmail, choices])
 
@@ -123,18 +127,16 @@ export default function App() {
    * @returns {Promise<void>}
    */
   const handleChoice = async (choice, set) => {
-    const email = userEmail
-    const remote = choices ? row => setRemoteChoice(getValidAccessToken, email, row) : null
-    const next = await saveChoice(email, choice, remote)
-    if (sameAccount(email)) set(previous => {
-      // Only this choice changed. Keep the other visible choices even if a
-      // blocked browser cache couldn't return their maps after the save.
-      const key = `${choice.month}:${choice.key}`
+    const active = accountSession.current
+    const key = `${choice.month}:${choice.key}`
+    const { value: next } = await saveInvoiceChoice(choice)
+    if (accountSession.current === active) set(previous => {
       const updated = { ...previous }
-      if (Object.hasOwn(next, key)) updated[key] = next[key]
+      if (next != null) updated[key] = next
       else delete updated[key]
       return updated
     })
+
   }
 
   // A Prepare-all run that finishes after a switch to another account must not
@@ -200,10 +202,31 @@ export default function App() {
    * @param {Function} choose applyLocalCopy or keepSavedCopy.
    * @returns {Promise<void>}
    */
-  const handleChooseCopy = async (choose) => {
+  const handleChooseCopy = async choose => {
+    if (choosing || (dirty && !window.confirm('You have unsaved changes on this page. Discard them?'))) return
+    const active = accountSession.current
     setChoosing(true)
     setChooseError(null)
-    try { await choose() } catch (err) { setChooseError(err?.message || "Couldn't save — please try again.") } finally { setChoosing(false) }
+    try {
+      await choose()
+      if (accountSession.current === active) setDirty(false)
+    } catch (err) {
+      if (accountSession.current === active) setChooseError(err?.message || "Couldn't save — please try again.")
+    } finally {
+      if (accountSession.current === active) setChoosing(false)
+    }
+  }
+
+  const handleResolveChoice = async (conflict, keepSaved) => {
+    if (choosing) return
+    const active = accountSession.current
+    setChoosing(true)
+    setChooseError(null)
+    try { await resolveChoice(conflict, keepSaved) } catch (err) {
+      if (accountSession.current === active) setChooseError(err.message)
+    } finally {
+      if (accountSession.current === active) setChoosing(false)
+    }
   }
 
   const effectiveConfig = useMemo(() => {
@@ -295,6 +318,7 @@ export default function App() {
     setPreparing(false)
   }, [resetCalculation])
   useEffect(() => {
+    queueMicrotask(() => { setChoosing(false); setChooseError(null) })
     if (!userEmail) return
     if (lastEmailRef.current && lastEmailRef.current !== userEmail) resetForAccount()
     lastEmailRef.current = userEmail
@@ -327,7 +351,28 @@ export default function App() {
     <div className={styles.shell}>
       <Sidebar page={page} onNavigate={handleNavigate} userEmail={userEmail} onSignOut={signOut} attention={attentionCount(payments.data)} />
       <main className={styles.main}>
-        {syncNotice && <p className={styles.notice} role="alert">{syncNotice}</p>}
+        {syncNotice && <p className={styles.notice} role="alert">{syncNotice} {retrySync && <button type="button" onClick={retrySync}>Retry sync</button>}</p>}
+        {choiceConflicts.length > 0 && (
+          <section className={styles.notice} aria-label="Monthly choices to review">
+            <p>Review these monthly choices before issuing the affected invoices.</p>
+            {choiceConflicts.map(conflict => {
+              const saved = choices?.find(row => row.month === conflict.month && row.kind === conflict.kind && row.key === conflict.key)
+              return <div key={conflict.id}>
+                <p>{conflict.month} · {conflict.key} · {({
+                  amount: 'Adjusted amount', lesson: 'Lesson counts', tier: 'Discount', review: 'Review answer', excluded: 'Excluded student',
+                })[conflict.kind]}</p>
+                <p>Saved: {saved?.value == null ? 'cleared' : JSON.stringify(saved.value)} · Other edit: {conflict.value == null ? 'cleared' : JSON.stringify(conflict.value)}</p>
+                <div className={styles.noticeActions}>
+                  <button type="button" disabled={choosing} onClick={() => handleResolveChoice({ ...conflict, baseRevision: saved?.revision ?? 0 }, true)}>Keep saved choice</button>
+                  <button type="button" disabled={choosing} onClick={() => handleResolveChoice({ ...conflict, baseRevision: saved?.revision ?? 0 }, false)}>Use other edit</button>
+                </div>
+              </div>
+            })}
+            {!localCopy && chooseError && <p role="alert">{chooseError}</p>}
+          </section>
+        )}
+        {priceReview && !priceReview.reviewed && page !== 'calculator' &&
+          <p className={styles.notice} role="status">Imported prices were rounded to agorot. <button type="button" onClick={() => handleNavigate('calculator')}>Review changed prices</button></p>}
         {localCopy && (
           <div className={styles.notice} role="status">
             <p>
@@ -346,6 +391,7 @@ export default function App() {
           <PaymentsPage
             key={userEmail}
             billing={payments}
+            defaultInvoiceDescription={settings.default_invoice_description}
             month={paymentsMonth}
             onMonthChange={setPaymentsMonth}
             customerDetails={settings.customer_details}
@@ -383,6 +429,9 @@ export default function App() {
             onPrepareStatusChange={handlePrepareStatusChange}
             reviewResolutions={reviewResolutions}
             onReviewResolutionChange={handleReviewResolutionChange}
+            choiceConflicts={choiceConflicts}
+            priceReview={priceReview}
+            onAcknowledgePrices={acknowledgePrices}
             onMergeStudents={handleMergeStudents}
             onUnmergeStudent={handleUnmergeStudent}
           />
@@ -402,6 +451,7 @@ export default function App() {
             config={config}
             settings={settings}
             onSave={saveSettings}
+            onDirtyChange={setDirty}
             getAccessToken={getValidAccessToken}
             exportData={() => ({ exportedAt: new Date().toISOString(), settings, choices: mapsToChoices({ amount: amountOverrides, lesson: lessonOverrides, tier: tierOverrides, review: reviewResolutions, excluded: excludedStudents }) })}
           />

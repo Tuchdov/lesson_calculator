@@ -19,9 +19,13 @@ async function setup(t) {
 }
 const doc = { custom_prices: { 'Dana Levy': { regular: { 60: 200, 45: 150, 30: 100 }, non_regular: { 60: 250, 45: 180, 30: 120 } } }, customer_details: { 'Dana Levy': { phone: '050-1234567', message: 'שלום {payer}' } }, default_message: 'היי', student_merges: {} }
 
+function operation(row, baseRevision = 0) {
+  return { ...row, operationId: crypto.randomUUID(), baseRevision }
+}
+
 test('settings save with a version and refuse an outdated copy', async t => {
   const { repo } = await setup(t)
-  assert.deepEqual(await repo.getAll(owner), { settings: null, choices: [] })
+  assert.deepEqual(await repo.getAll(owner), { settings: null, choices: [], conflicts: [] })
   const first = await repo.saveSettings(owner, { doc, baseVersion: 0 })
   assert.equal(first.version, 1)
   await repo.saveSettings(owner, { doc: { ...doc, default_message: 'newer' }, baseVersion: 1 })
@@ -41,14 +45,19 @@ test('settings reject unknown keys, bad prices and oversized documents', async t
 
 test('choices upsert, clear with null and validate per kind', async t => {
   const { repo } = await setup(t)
-  await repo.setChoice(owner, { month: '2026-11', kind: 'amount', key: 'Dana Levy', value: 321.5 })
-  await repo.setChoice(owner, { month: '2026-11', kind: 'amount', key: 'Dana Levy', value: 300 })
-  await repo.setChoice(owner, { month: '2026-11', kind: 'review', key: 'Dana Levy:e1', value: { mode: 'fixed', amount: 40 } })
-  await repo.setChoice(owner, { month: '2026-11', kind: 'excluded', key: 'Gil', value: true })
-  await repo.setChoice(owner, { month: '2026-11', kind: 'excluded', key: 'Gil', value: null })
+  const choice = { month: '2026-11', kind: 'amount', key: 'Dana Levy' }
+  const first = operation({ ...choice, value: 321.5 })
+  await repo.setChoice(owner, first)
+  await repo.setChoice(owner, operation({ ...choice, value: 300 }, 1))
+  const excluded = { month: '2026-11', kind: 'excluded', key: 'Gil' }
+  const add = operation({ ...excluded, value: true })
+  await repo.setChoice(owner, add)
+  await repo.setChoice(owner, operation({ ...excluded, value: null }, 1))
+  assert.equal((await repo.setChoice(owner, first)).choice.value, 321.5)
+  assert.equal((await repo.setChoice(owner, add)).choice.value, true)
   assert.deepEqual((await repo.getAll(owner)).choices, [
-    { month: '2026-11', kind: 'amount', key: 'Dana Levy', value: 300 },
-    { month: '2026-11', kind: 'review', key: 'Dana Levy:e1', value: { mode: 'fixed', amount: 40 } },
+    { ...choice, value: 300, revision: 2 },
+    { ...excluded, value: null, revision: 2 },
   ])
   for (const bad of [
     { month: '2026-13', kind: 'amount', key: 'Dana', value: 1 },
@@ -57,7 +66,7 @@ test('choices upsert, clear with null and validate per kind', async t => {
     { month: '2026-11', kind: 'lesson', key: 'Dana', value: { 60: 1.5, 45: 0, 30: 0 } },
     { month: '2026-11', kind: 'tier', key: 'Dana', value: 'premium' },
     { month: '2026-11', kind: 'review', key: 'Dana:e1', value: { mode: 'guess' } },
-  ]) await assert.rejects(repo.setChoice(owner, bad), err => err.status === 400)
+  ]) await assert.rejects(repo.setChoice(owner, operation(bad)), err => err.status === 400)
 })
 
 test('fixed review amounts require money without boolean or null coercion on every write path', async t => {
@@ -66,19 +75,18 @@ test('fixed review amounts require money without boolean or null coercion on eve
   const invalid = [undefined, null, true, false, '', '  ', [], {}, -1, Infinity, 'bad', 1.234]
   for (const amount of invalid) {
     const choice = { ...row, value: { mode: 'fixed', amount } }
-    await assert.rejects(repo.setChoice(owner, choice), err => err.status === 400)
-    const merged = await repo.mergeChoices(owner, { choices: [choice], overwrite: true })
-    assert.equal(merged.skipped, 1)
-    assert.deepEqual(merged.choices, [])
+    await assert.rejects(repo.setChoice(owner, operation(choice)), err => err.status === 400)
+    await assert.rejects(repo.mergeChoices(owner, { choices: [operation(choice)], overwrite: true }), err => err.status === 400)
   }
   const imported = await repo.importLocal(owner, { settings: doc, choices: invalid.map(amount => ({ ...row, value: { mode: 'fixed', amount } })) })
   assert.equal(imported.skipped, invalid.length)
   assert.deepEqual(imported.choices, [])
+  let revision = 0
   for (const amount of [0, 40.5, '0', '40.50']) {
-    await repo.setChoice(owner, { ...row, value: { mode: 'fixed', amount } })
+    await repo.setChoice(owner, operation({ ...row, value: { mode: 'fixed', amount } }, revision++))
     assert.equal((await repo.getAll(owner)).choices[0].value.amount, amount)
   }
-  for (const mode of ['free', 'base', 'prorata']) await repo.setChoice(owner, { ...row, value: { mode } })
+  for (const mode of ['free', 'base', 'prorata']) await repo.setChoice(owner, operation({ ...row, value: { mode } }, revision++))
 })
 
 test('settings enforce the UTF-8 byte limit and validate nested customer details and merges', async t => {
@@ -103,7 +111,7 @@ test('a browser import fills an empty account once and never overwrites', async 
   const first = await repo.importLocal(owner, { settings: doc, choices })
   assert.equal(first.imported, true)
   assert.deepEqual(first.settings, { doc, version: 1 })
-  assert.deepEqual(first.choices, choices)
+  assert.deepEqual(first.choices, choices.map(choice => ({ ...choice, revision: 1 })))
   const second = await repo.importLocal(owner, { settings: { ...doc, default_message: 'other browser' }, choices: [] })
   assert.equal(second.imported, false)
   assert.equal(second.settings.doc.default_message, 'היי')
@@ -119,7 +127,7 @@ test('an import leaves out entries the server cannot store instead of refusing e
   assert.equal(result.imported, true)
   assert.equal(result.skipped, 5)
   assert.deepEqual(result.settings.doc.customer_details, doc.customer_details)
-  assert.deepEqual(result.choices, [good])
+  assert.deepEqual(result.choices, [{ ...good, revision: 1 }])
 })
 
 test('a blank student name is reported as missing, not too long', async t => {
@@ -131,8 +139,8 @@ test('a blank student name is reported as missing, not too long', async t => {
 
 test('merged choices fill gaps, or replace and clear when overwriting', async t => {
   const { repo } = await setup(t)
-  await repo.setChoice(owner, { month: '2026-11', kind: 'amount', key: 'Dana', value: 100 })
-  await repo.setChoice(owner, { month: '2026-11', kind: 'excluded', key: 'Gil', value: true })
+  await repo.setChoice(owner, operation({ month: '2026-11', kind: 'amount', key: 'Dana', value: 100 }))
+  await repo.setChoice(owner, operation({ month: '2026-11', kind: 'excluded', key: 'Gil', value: true }))
   const filled = await repo.mergeChoices(owner, { choices: [
     { month: '2026-11', kind: 'amount', key: 'Dana', value: 999 },
     { month: '2026-11', kind: 'amount', key: 'Noa', value: 50 },
@@ -140,10 +148,51 @@ test('merged choices fill gaps, or replace and clear when overwriting', async t 
   ] })
   assert.equal(filled.skipped, 1)
   assert.deepEqual(filled.choices.filter(c => c.kind === 'amount').map(c => [c.key, c.value]), [['Dana', 100], ['Noa', 50]])
+  assert.equal(filled.conflicts[0].value, 999)
   const replaced = await repo.mergeChoices(owner, { overwrite: true, choices: [
-    { month: '2026-11', kind: 'amount', key: 'Dana', value: 999 },
-    { month: '2026-11', kind: 'excluded', key: 'Gil', value: null },
+    operation({ month: '2026-11', kind: 'amount', key: 'Dana', value: 999, conflictId: filled.conflicts[0].id }, 1),
+    operation({ month: '2026-11', kind: 'excluded', key: 'Gil', value: null }, 1),
   ] })
   assert.equal(replaced.skipped, 0)
-  assert.deepEqual(replaced.choices.map(c => [c.kind, c.key, c.value]), [['amount', 'Dana', 999], ['amount', 'Noa', 50]])
+  assert.deepEqual(replaced.choices.map(c => [c.kind, c.key, c.value]), [['amount', 'Dana', 999], ['amount', 'Noa', 50], ['excluded', 'Gil', null]])
+})
+
+test('a stale offline chain cannot overwrite a newer clear and exact replays preserve newer choices', async t => {
+  const { repo } = await setup(t)
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  const first = operation({ ...row, value: 100 })
+  const edit = operation({ ...row, value: 200 }, 1)
+  const thenClear = operation({ ...row, value: null, previousOperationId: edit.operationId }, 1)
+  await repo.setChoice(owner, first)
+  await repo.setChoice(owner, operation({ ...row, value: null }, 1))
+  let result = await repo.mergeChoices(owner, { choices: [edit, thenClear], overwrite: true })
+  assert.equal(result.choices[0].value, null)
+  assert.equal(result.choices[0].revision, 2)
+  assert.equal(result.conflicts[0].value, 200)
+  await repo.setChoice(owner, operation({ ...row, value: 300, conflictId: result.conflicts[0].id, keepSaved: true }, 2))
+  await repo.setChoice(owner, operation({ ...row, value: 350 }, 2))
+  result = await repo.mergeChoices(owner, { choices: [edit, thenClear], overwrite: true })
+  assert.equal(result.choices[0].value, 350)
+  assert.equal(result.choices[0].revision, 3)
+  assert.equal(result.conflicts.length, 0)
+  const overwrite = operation({ ...row, value: 500 }, 3)
+  const clear = operation({ ...row, value: null, previousOperationId: overwrite.operationId }, 3)
+  result = await repo.mergeChoices(owner, { choices: [overwrite, clear], overwrite: true })
+  assert.equal(result.choices[0].value, null)
+  assert.equal(result.choices[0].revision, 5)
+})
+
+test('legacy sub-agora prices import alongside intact contacts and intentional empty keyword lists', async t => {
+  const { repo } = await setup(t)
+  const legacy = { ...doc, lesson_keywords: [], cancelled_keywords: null, default_prices: {
+    regular: { 60: 100.666, 45: 95, 30: 80 }, non_regular: { 60: 120, 45: 100, 30: 90 },
+  }, custom_prices: { 'Dana Levy': { 60: 100.125, 45: 80, 30: 70 } } }
+  await assert.rejects(repo.saveSettings(owner, { doc: legacy, baseVersion: 0 }), /Invalid default price/)
+  const saved = await repo.importLocal(owner, { settings: legacy })
+  assert.equal(saved.settings.doc.default_prices.regular['60'], 100.67)
+  assert.equal(saved.settings.doc.custom_prices['Dana Levy']['60'], 100.13)
+  assert.deepEqual(saved.settings.doc.customer_details, doc.customer_details)
+  assert.deepEqual(saved.settings.doc.lesson_keywords, [])
+  assert.equal(saved.settings.doc.cancelled_keywords, null)
+  assert.deepEqual(saved.priceChanges.map(change => change.from), [100.666, 100.125])
 })

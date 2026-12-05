@@ -2,7 +2,7 @@ import { createElement } from 'react'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PaymentsPage } from '../../src/components/PaymentsPage.jsx'
-import { MARK_PAID_EVIDENCE } from '../../src/lib/payments.js'
+import { MARK_PAID_EVIDENCE, linkInputs } from '../../src/lib/payments.js'
 
 const MONTH = '2026-11'
 const base = {
@@ -10,7 +10,7 @@ const base = {
   currentAgorot: 0, currentVersion: null, paidAgorot: 0, priorAgorot: 0, remainingAgorot: 0,
 }
 const dana = { ...base, id: 'dana', name: 'דנה לוי', aliases: ['דנה לוי'], invoices: [{ id: 'i1', month: '2026-10', chargeAgorot: 30000, paidAgorot: 0 }, { id: 'i2', month: MONTH, chargeAgorot: 30000, paidAgorot: 0 }], priorAgorot: 30000, remainingAgorot: 60000, currentAgorot: 30000, currentVersion: 1 }
-const gil = { ...base, id: 'gil', name: 'Gil Cohen', aliases: ['Gil Cohen'], invoices: [{ id: 'i3', month: MONTH, chargeAgorot: 45000, paidAgorot: 0 }], remainingAgorot: 45000, request: { link: 'https://pay.example/gil' } }
+const gil = { ...base, id: 'gil', name: 'Gil Cohen', aliases: ['Gil Cohen'], invoices: [{ id: 'i3', month: MONTH, chargeAgorot: 45000, paidAgorot: 0 }], remainingAgorot: 45000, request: { id: 'gil-link', reusable: true, link: 'https://pay.example/gil', inputs: linkInputs({ payerName: 'Gil Cohen', lessonStudent: 'Gil Cohen', phone: '0527654321' }) } }
 const noa = { ...base, id: 'noa', name: 'Noa Mizrahi', invoices: [{ id: 'i4', month: MONTH, chargeAgorot: 30000, paidAgorot: 0 }], remainingAgorot: 30000, pending: [{ id: 'e1', transactionId: 'T1', amountAgorot: 30000, statusCode: '2' }], hold: 'Payment reported' }
 const omer = { ...base, id: 'omer', name: 'Omer Paz', invoices: [{ id: 'i5', month: MONTH, chargeAgorot: 30000, paidAgorot: 30000 }], payments: [{ id: 'p1', source: 'cash', netAgorot: 30000 }] }
 const details = { 'דנה לוי': { phone: '0501234567', full_name: 'דנה לוי' }, 'Gil Cohen': { phone: '0527654321' } }
@@ -185,4 +185,42 @@ describe('Payments page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Owes' }))
     expect(screen.getByRole('button', { name: /Owes/ }).closest('th').getAttribute('aria-sort')).toBe('ascending')
   })
+})
+
+it('requires the refreshed balance to be reviewed after another tab records a payment', async () => {
+  const { rerender, props } = renderPage()
+  fireEvent.click(within(rowOf('Gil Cohen')).getByRole('button', { name: 'Mark paid' }))
+  const changed = { ...gil, request: null, revision: 4, remainingAgorot: 31000 }
+  const latest = billing({ students: [changed] })
+  rerender(createElement(PaymentsPage, { ...props, billing: latest }))
+  expect(screen.getByRole('button', { name: 'Record ₪450' }).disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Review new amount' }))
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Record ₪310' })))
+  expect(latest.action).toHaveBeenCalledWith('recordManual', expect.objectContaining({ revision: 4, amountAgorot: 31000 }))
+})
+
+it('omits a stale payer link and keeps a failed clipboard reminder selectable', async () => {
+  const deny = vi.fn(async () => { throw new Error('permission denied') })
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: deny } })
+  const open = vi.spyOn(window, 'open').mockReturnValue(null)
+  renderPage({ customerDetails: { ...details, 'Gil Cohen': { phone: '0551112222', full_name: 'Parent Cohen' } } })
+  fireEvent.click(within(rowOf('Gil Cohen')).getByRole('button', { name: 'Remind' }))
+  const url = new URL(open.mock.calls[0][0])
+  expect(url.searchParams.get('text')).not.toContain(gil.request.link)
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Copy' })))
+  expect(screen.getByText(/Copy failed/)).toBeTruthy()
+  expect(screen.getByRole('textbox').value).toContain('₪450')
+  delete navigator.clipboard
+})
+
+it('keeps historical review open before the first invoice and after a failed refresh', () => {
+  const legacy = { ...base, id: 'legacy', name: 'Historical Student', legacy: [{ id: 'l1', month: '2026-01', amountAgorot: 10000 }] }
+  const original = billing({ students: [legacy] })
+  const { rerender, props } = renderPage({ billing: original })
+  fireEvent.click(screen.getByRole('button', { name: /notice needs attention/ }))
+  const notice = screen.getByText(/old payment link from January 2026/).closest('li')
+  fireEvent.click(within(notice).getByRole('button', { name: 'Review' }))
+  rerender(createElement(PaymentsPage, { ...props, billing: billing({}, { data: null, error: 'Offline' }) }))
+  expect(screen.getByText('Manage payments').closest('details').open).toBe(true)
+  expect(screen.getByRole('button', { name: /Record paid \/ closed status/ }).disabled).toBe(true)
 })

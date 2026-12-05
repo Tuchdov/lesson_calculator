@@ -47,10 +47,15 @@ The first sign-in after upgrading uploads that browser's settings to an empty
 account. If the account already has different settings, the saved ones are used
 and Settings offers "Use this browser's settings"; the browser copy is kept
 under `vocalCalc:settingsBackup:<hash>`. Saves carry a version, so an outdated
-tab or device is refused instead of overwriting newer changes. When
-`/api/settings` can't be reached (offline, or `npm run dev` without the API),
-the app works from the browser's copy as before. Settings → Export my settings
-downloads everything as JSON.
+tab or device rebases disjoint edits and asks the teacher to choose when both
+copies edited a field. When `/api/settings` is unreachable, edits that reach the
+browser outbox sync on reconnect or **Retry sync**. Monthly choices carry
+individual revisions and replay identifiers, including clears. First sync
+preserves divergent browser and server choices for review before issuing the
+affected invoices. The calculator compares imported prices that needed
+sub-agora rounding against the original browser backup before issuing the
+month. Settings → Export my settings downloads the active settings and choices
+as JSON.
 
 ## Environment variables
 
@@ -64,6 +69,7 @@ downloads everything as JSON.
 | `BILLING_MODE` | `shadow` (default), `live`, or `recovery`; only live can dispatch links |
 | `PAYMENT_PAYLOAD_KEY` | Base64 AES-256 key for stored callback replay fields |
 | `MAKE_WEBHOOK_URL`, `MAKE_API_KEY` | Creation webhook and its `x-make-apikey` credential |
+| `BILLING_PUBLIC_ORIGIN` | Exact origin used for signed links. Set the localhost origin for local sandbox, the preview origin for preview, and the stable public HTTPS origin for production. No trailing slash. |
 | `MAKE_RESULT_SECRET` | Authenticates result delivery to the app |
 | `MAKE_NOTIFY_SECRET` | Authenticates forwarding from Make; when set, every notification must supply it. Required to associate new reports with billing requests; it does not establish Grow authenticity |
 | `MAKE_OPERATIONS_WEBHOOK_URL` | Approval workflow described below |
@@ -108,8 +114,8 @@ These are the same fields the direct scenario already receives
 saved invoices, earlier unpaid months included.
 
 Map `billing_reference` into Grow Custom Field 1. Select delivery mode `none`,
-regular charge, and a single payment. Set Notify URL to the stable deployed
-`https://<app>/api/grow-notify`. Export the old scenario before editing it.
+regular charge, and a single payment. Set Notify URL to the Grow Notify URL Webhook trigger in Make.
+The trigger forwards the original envelope to the stable deployed `/api/grow-notify` endpoint. Export the old scenario before editing it.
 
 After Grow creates the link, add an HTTP POST to
 `https://<app>/api/payment-link-result` with header
@@ -182,11 +188,15 @@ That redelivery replaces the anonymous replay payload without duplicating the
 receipt. Each forwarding credential authenticates only that hop; confirmation
 still requires checking Grow.
 
-Existing deployments must run `npm run db:migrate` for migrations 002–004
+Existing deployments must run `npm run db:migrate` for migrations 002–007
 before deploying this version (003 stores each link's preview title, photo and
 payment-details fingerprint). With `PAY_LINK_SECRET` set, links are sent as the
 signed `/api/pay` page so WhatsApp's preview shows the invoice text; the ledger
-keeps the raw Grow link for matching Make's result. Older receipts have no recorded forwarding authentication;
+keeps the raw Grow link for matching Make's result. Migration 005 preserves
+the primary result and the last recorded conflicting result. Backfilled reviews
+inherit the available closure evidence. Reconcile earlier overwritten conflicts
+from Make execution history and Grow. Migrations 006 and 007 store monthly
+choice revisions and invoice batch acknowledgements. Older receipts have no recorded forwarding authentication;
 their existing links and owner decisions are preserved. Unmatched older receipts
 require authenticated redelivery before they can be associated with a request.
 
@@ -196,8 +206,10 @@ Grow, then uses **Manage payments → Confirm after checking Grow** and records
 evidence. Confirmation posts the transaction once, allocates against the original
 invoices, and queues approval. Unsupported currencies/installments/statuses stay
 in review. An authenticated report arriving before the creation result is
-quarantined until the process ID can be matched; it never creates debt or posts
-payment automatically.
+quarantined until the process ID maps to one request. If the process remains
+unmatched or ambiguous, record reconciliation evidence under Payments →
+Needs attention after checking Grow. This frees the receipt's intake slot while
+retaining its identity for duplicate detection.
 
 Historical browser links are copied to review records before old local copies
 are pruned. They do not establish debt or payment. Inspect their status in Grow,
@@ -229,7 +241,8 @@ module confirms success, use a final webhook response:
 
 Do not hardcode `approved:true` on an error route. The app interprets an unexpected
 response as uncertain, not successful. Test a real sandbox callback's required
-fields and repeated acknowledgement before enabling replay. [Approval reference](https://developers.grow.business/reference/approve-transaction-1)
+fields and repeated acknowledgement before enabling replay. A worker that loses its lease after dispatch leaves
+the job for manual reconciliation. [Approval reference](https://developers.grow.business/reference/approve-transaction-1)
 
 Schedule a Make HTTP POST to `https://<app>/api/payment-jobs` with header
 `x-payment-jobs-secret: <PAYMENT_JOBS_SECRET>`. Each invocation processes at most

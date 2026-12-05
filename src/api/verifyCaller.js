@@ -20,14 +20,19 @@ export async function verifyCaller(accessToken, { allowedEmail, clientId, fetchI
     throw new ServiceError(503, 'Could not reach Google. Try again.', { retryable: true })
   }
 
+  if (res.status === 429 || res.status >= 500) {
+    throw new ServiceError(503, 'Google sign-in is temporarily unavailable. Try again.', { retryable: true })
+  }
+  if (!res.ok) throw new ServiceError(401, 'Sign in again.')
   let data
   try {
     data = await res.json()
-  } catch {
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw new ServiceError(503, 'Could not read the Google response. Try again.', { retryable: true })
     throw new ServiceError(401, 'Sign in again.')
   }
 
-  if (!res.ok || !data.email || !data.aud) {
+  if (!data?.email || !data.aud) {
     throw new ServiceError(401, 'Sign in again.')
   }
 
@@ -40,7 +45,7 @@ export async function verifyCaller(accessToken, { allowedEmail, clientId, fetchI
     throw new ServiceError(403, 'Not authorized.')
   }
 
-  if (data.email !== allowedEmail) {
+  if (data.email !== allowedEmail || ![true, 'true'].includes(data.email_verified)) {
     throw new ServiceError(403, 'Not authorized.')
   }
   return data.email

@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto'
-import { createDatabase, one } from '../src/api/db.js'
+import { createDatabase, one, query } from '../src/api/db.js'
 import { createBillingRepository } from '../src/api/billingRepository.js'
 import { createPaymentEvents } from '../src/api/paymentEvents.js'
 import { createSettingsRepository } from '../src/api/settingsRepository.js'
@@ -17,7 +17,7 @@ export function config() {
   }
 }
 // The minimum schema this code needs (db/migrations).
-const SCHEMA_VERSION = 4
+const REQUIRED_SCHEMA = [1, 2, 3, 4, 5, 6, 7]
 
 /**
  * The database, once its migrations support this code. Settings need only this;
@@ -30,11 +30,16 @@ async function migratedDatabase() {
     database = createDatabase({ url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN })
     databaseUrl = process.env.TURSO_DATABASE_URL
   }
-  let version
-  try { version = await one(database, 'SELECT MAX(version) AS version FROM schema_migrations') } catch {
-    throw new ServiceError(503, 'Run the billing database migrations before using Billing.')
+  let versions
+  try {
+    versions = new Set((await query(database, 'SELECT version FROM schema_migrations')).map(row => row.version))
+  } catch (error) {
+    if (/no such table: (?:main\.)?schema_migrations\b/i.test(error.message)) {
+      throw new ServiceError(503, 'Run the billing database migrations before using Billing.')
+    }
+    throw new ServiceError(503, 'The billing database is temporarily unavailable. Try again.', { retryable: true })
   }
-  if (!(version?.version >= SCHEMA_VERSION)) throw new ServiceError(503, 'Unsupported billing database version. Run the billing database migrations.')
+  if (!REQUIRED_SCHEMA.every(version => versions.has(version))) throw new ServiceError(503, 'Unsupported billing database version. Run the billing database migrations.')
   return database
 }
 
@@ -50,19 +55,27 @@ export async function storageRuntime() {
 export async function runtime() {
   await migratedDatabase()
   const options = config()
-  const control = await one(database, 'SELECT environment,merchant FROM billing_control WHERE id=1')
+  let control
+  try {
+    control = await one(database, 'SELECT environment,merchant FROM billing_control WHERE id=1')
+  } catch {
+    throw new ServiceError(503, 'The billing database is temporarily unavailable. Try again.', { retryable: true })
+  }
   if (control?.environment !== options.environment || control?.merchant !== options.merchant) throw new ServiceError(503, 'Billing database belongs to another environment/merchant or has not been configured.')
   return { repository: createBillingRepository(database, options), events: createPaymentEvents(database, options), options }
 }
 
-/**
- * Links point back at whichever deployment minted them.
- * @param {object} req The Vercel request.
- * @returns {string | undefined} The https origin.
- */
-export function requestOrigin(req) {
-  const host = req.headers['x-forwarded-host'] || req.headers.host
-  return host ? `https://${host}` : undefined
+export function publicLinkOrigin(linkSecret) {
+  if (!linkSecret) return undefined
+  try {
+    const value = process.env.BILLING_PUBLIC_ORIGIN
+    const url = new URL(value)
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    if (url.origin === value && (url.protocol === 'https:' || (local && url.protocol === 'http:' && process.env.GROW_ENVIRONMENT === 'sandbox'))) return url.origin
+  } catch {
+    // Report the setting name without echoing its value.
+  }
+  throw new ServiceError(503, 'Set BILLING_PUBLIC_ORIGIN to the deployment origin before wrapping payment links.')
 }
 
 export async function caller(req) {

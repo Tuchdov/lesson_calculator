@@ -8,7 +8,7 @@ const JPEG = btoa(String.fromCharCode(0xff, 0xd8, 0xff, 0xe0, 1, 2, 3))
 const URL_OUT = 'https://abc.public.blob.vercel-storage.com/preview/photo-x.jpg'
 
 function tokeninfo(email = ALLOWED_EMAIL) {
-  return async () => ({ ok: true, json: async () => ({ email, aud: CLIENT_ID, expires_in: '3599' }) })
+  return async () => ({ ok: true, json: async () => ({ email, aud: CLIENT_ID, email_verified: 'true', expires_in: '3599' }) })
 }
 
 function args(overrides = {}) {

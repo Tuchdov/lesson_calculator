@@ -1,3 +1,5 @@
+import { ServiceError } from './serviceError.js'
+import { requestsForProcess } from './paymentResultMatching.js'
 import { transaction, one, query } from './db.js'
 import { digest, id, fail } from './billingRepository.js'
 import { toAgorot } from '../lib/billing.js'
@@ -88,10 +90,11 @@ export function createPaymentEvents(db, { environment, merchant, payloadKey, ope
     return transaction(db, async tx => {
       const previous = await one(tx, "SELECT * FROM payment_events WHERE provider='grow' AND environment=? AND merchant=? AND fingerprint=?", [environment, merchant, fingerprint])
       if (previous && (previous.forwarding_authenticated || !authenticated || ['confirmed', 'dismissed'].includes(previous.state))) {
-        if (previous.state !== 'confirmed') await tx.execute({ sql: "INSERT INTO integration_jobs(id,operation,event_id) VALUES(?,'verify',?) ON CONFLICT(operation,event_id) DO NOTHING", args: [id(), previous.id] })
+        if (!['confirmed', 'dismissed'].includes(previous.state)) await tx.execute({ sql: "INSERT INTO integration_jobs(id,operation,event_id) VALUES(?,'verify',?) ON CONFLICT(operation,event_id) DO NOTHING", args: [id(), previous.id] })
         return { received: true, duplicate: true }
       }
-      const request = authenticated ? await one(tx, 'SELECT * FROM payment_requests WHERE environment=? AND merchant=? AND process_id=?', [environment, merchant, processId]) : null
+      const matches = authenticated ? await requestsForProcess(tx, environment, merchant, processId) : []
+      const request = matches.length === 1 ? matches[0] : null
       // Anonymous quarantine cannot consume authenticated request or orphan capacity.
       const count = await one(tx, `SELECT COUNT(*) AS n FROM payment_events WHERE environment=? AND merchant=? AND forwarding_authenticated=? AND ${request ? 'request_id=?' : "request_id IS NULL AND state='quarantined'"}`, request ? [environment, merchant, authenticated ? 1 : 0, request.id] : [environment, merchant, authenticated ? 1 : 0])
       if (count.n >= (request ? 100 : 250)) fail('Notification intake needs review. Please retry later.', 429)
@@ -122,9 +125,10 @@ export function createPaymentEvents(db, { environment, merchant, payloadKey, ope
         ((j.state='pending' AND j.next_attempt<=?) OR (j.state='running' AND j.lease_until<=?)) ORDER BY j.rowid LIMIT 1`, [environment, merchant, now(), now()])
       if (!job) return null
       // A reclaimed approval may already have reached Grow. Only replay after proving it safe.
-      const state = job.operation === 'approve' && job.state === 'running' && !approvalReplaySafe ? 'needs_review' : 'running'
-      await tx.execute({ sql: 'UPDATE integration_jobs SET state=?,generation=generation+1,attempts=attempts+1,lease_until=?,error=? WHERE id=?', args: [state, now() + 30_000, state === 'needs_review' ? 'Approval outcome unknown. Check Grow before replay.' : null, job.id] })
-      return { ...job, state, attempts: job.attempts + 1, generation: job.generation + 1 }
+      const state = job.operation === 'approve' && job.state === 'running' ? 'needs_review' : 'running'
+      const leaseUntil = now() + 30_000
+      await tx.execute({ sql: 'UPDATE integration_jobs SET state=?,generation=generation+1,attempts=attempts+1,lease_until=?,error=? WHERE id=?', args: [state, leaseUntil, state === 'needs_review' ? 'Approval outcome unknown. Check Grow before replay.' : null, job.id] })
+      return { ...job, state, lease_until: leaseUntil, attempts: job.attempts + 1, generation: job.generation + 1 }
     })
   }
   /**
@@ -136,11 +140,12 @@ export function createPaymentEvents(db, { environment, merchant, payloadKey, ope
    * @returns {Promise<void>}
    */
   async function finish(job, state, error = null, retry = false) {
-    await transaction(db, async tx => {
-      const result = await tx.execute({ sql: 'UPDATE integration_jobs SET state=?,error=?,next_attempt=?,lease_until=0 WHERE id=? AND generation=? AND state=\'running\'', args: [state, error, now() + Math.min(60 * 60_000, 60_000 * 2 ** job.attempts), job.id, job.generation] })
-      if (!result.rowsAffected) return
+    return transaction(db, async tx => {
+      const result = await tx.execute({ sql: 'UPDATE integration_jobs SET state=?,error=?,next_attempt=?,lease_until=0 WHERE id=? AND generation=? AND state=\'running\' AND lease_until>?', args: [state, error, now() + Math.min(60 * 60_000, 60_000 * 2 ** job.attempts), job.id, job.generation, now()] })
+      if (!result.rowsAffected) return false
       if (state === 'done') await scheduleResolvedPayloads(tx, now())
       if (!retry && state === 'needs_review') await tx.execute({ sql: 'UPDATE integration_payloads SET purge_after=NULL WHERE id=?', args: [job.event_id] })
+      return true
     })
   }
   /**
@@ -175,19 +180,34 @@ export function createPaymentEvents(db, { environment, merchant, payloadKey, ope
         await finish(job, 'needs_review', 'Cannot decrypt approval payload. Restore the payload key.')
         continue
       }
+      const call = JSON.stringify({ version: 1, action: 'approve', jobId: job.id, data })
+      if (payload.expires_at <= now() || job.lease_until <= now()) {
+        await finish(job, 'needs_review', 'Replay payload or lease expired before dispatch. Reconcile in Grow.')
+        continue
+      }
       try {
-        const response = await fetchImpl(operationsUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-make-apikey': apiKey }, body: JSON.stringify({ version: 1, action: 'approve', jobId: job.id, data }), signal: AbortSignal.timeout(4000) })
+        const response = await fetchImpl(operationsUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-make-apikey': apiKey }, body: call, signal: AbortSignal.timeout(4000) })
         const body = await response.json()
         if (!response.ok || body?.version !== 1 || body.action !== 'approve' || body.jobId !== job.id || body.approved !== true) throw new Error('Approval outcome unknown')
-        await finish(job, 'done')
       } catch {
         const retry = approvalReplaySafe && job.attempts < 5 && now() + 60_000 * 2 ** job.attempts < payload.expires_at
         await finish(job, retry ? 'pending' : 'needs_review', 'Approval did not return a confirmed result. Check Grow before replay.', retry)
+        continue
+      }
+      // An acknowledged payment must never enter the provider failure branch.
+      // Try the guarded local commit again while this worker still owns the lease.
+      for (let attempt = 0; attempt < 3 && now() < job.lease_until; attempt++) {
+        try {
+          await finish(job, 'done')
+          break
+        } catch {
+          if (attempt === 2) throw new ServiceError(503, 'Approval acknowledged in Make. Local confirmation is unavailable. Reconcile the job before replaying.')
+        }
       }
     }
     // Expiration never silently discards an unresolved payload.
     await transaction(db, async tx => {
-      await tx.execute({ sql: "UPDATE integration_jobs SET state='needs_review',error='Replay payload expired. Reconcile in Grow.' WHERE state IN ('pending','running') AND event_id IN (SELECT id FROM integration_payloads WHERE expires_at<=?)", args: [now()] })
+      await tx.execute({ sql: "UPDATE integration_jobs SET state='needs_review',error='Replay payload expired. Reconcile in Grow.' WHERE (state='pending' OR (state='running' AND lease_until<=?)) AND event_id IN (SELECT id FROM integration_payloads WHERE expires_at<=?)", args: [now(), now()] })
       const purge = await query(tx, `SELECT p.id FROM integration_payloads p WHERE p.ciphertext IS NOT NULL AND p.purge_after<=?
         AND NOT EXISTS(SELECT 1 FROM integration_jobs j WHERE j.event_id=p.id AND j.state!='done')`, [now()])
       for (const p of purge) await tx.execute({ sql: 'UPDATE integration_payloads SET ciphertext=NULL,purged_at=? WHERE id=?', args: [now(), p.id] })

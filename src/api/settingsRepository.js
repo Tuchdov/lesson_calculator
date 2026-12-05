@@ -1,3 +1,4 @@
+import { DURATIONS, PRICE_TIERS, normalizeLegacyPrices } from '../lib/invoicePrices.js'
 import { transaction, query, one } from './db.js'
 import { ServiceError } from './serviceError.js'
 import { validateMonth } from '../lib/billing.js'
@@ -30,6 +31,17 @@ function isMoney(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1_000_000 && Math.abs(value * 100 - Math.round(value * 100)) < 1e-6
 }
 
+function record(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function priceTable(value, complete) {
+  return record(value) && (!complete || DURATIONS.every(duration => Object.hasOwn(value, duration)))
+    && Object.entries(value).every(([duration, price]) => DURATIONS.includes(duration)
+      && (isMoney(price) || (!complete && (price == null || price === ''
+        || typeof price === 'string' && price.trim() !== '' && isMoney(Number(price))))))
+}
+
 /**
  * Checks a settings document has only the known settings, with the shapes the
  * app reads (userSettings.js DEFAULT_SETTINGS).
@@ -51,13 +63,19 @@ function requireSettings(doc) {
       if (name.length > MAX_NAME) fail('A student name is too long.')
     }
   }
+  for (const name of ['default_message', 'default_invoice_description', 'preview_image']) {
+    if (doc[name] != null && typeof doc[name] !== 'string') fail(`Invalid setting: ${name}.`)
+  }
+  for (const name of ['paid_cancellation_phrases', 'cancelled_keywords', 'lesson_keywords', 'makeup_phrases']) {
+    if (doc[name] != null && (!Array.isArray(doc[name]) || doc[name].some(value => typeof value !== 'string'))) fail(`Invalid setting: ${name}.`)
+  }
+  const defaults = doc.default_prices
+  if (defaults != null && (!record(defaults) || (Object.keys(defaults).length
+    && (Object.keys(defaults).some(tier => !PRICE_TIERS.includes(tier)) || PRICE_TIERS.some(tier => !priceTable(defaults[tier], true)))))) fail('Invalid default price.')
   for (const prices of Object.values(doc.custom_prices ?? {})) {
-    if (!prices || typeof prices !== 'object') fail('Invalid custom price.')
-    for (const tier of Object.values(prices)) {
-      // A price is either one per-length table ({60,45,30}) or one per tier.
-      const table = typeof tier === 'object' && tier !== null ? Object.values(tier) : [tier]
-      if (table.some(price => price !== '' && price != null && !isMoney(Number(price)))) fail('Invalid custom price.')
-    }
+    if (!record(prices)) fail('Invalid custom price.')
+    const tiers = Object.entries(prices)
+    if (!priceTable(prices, false) && !tiers.every(([tier, table]) => PRICE_TIERS.includes(tier) && priceTable(table, false))) fail('Invalid custom price.')
   }
   for (const details of Object.values(doc.customer_details ?? {})) {
     if (!details || typeof details !== 'object' || Array.isArray(details)) fail('Invalid customer details.')
@@ -103,7 +121,8 @@ function cleanSettings(doc) {
       return ok
     }))
   }
-  return { doc: cleaned, skipped }
+  const normalized = normalizeLegacyPrices(cleaned)
+  return { ...normalized, skipped }
 }
 
 /**
@@ -167,27 +186,32 @@ function validChoices(choices) {
   return { valid, skipped: choices.length - valid.length }
 }
 
-/**
- * The statement that stores one choice row.
- * @param {string} owner The teacher.
- * @param {object} choice A valid {month, kind, key, value} row.
- * @param {boolean} overwrite Whether it replaces a saved choice for the same
- *   invoice, or only fills a gap.
- * @returns {object} The libSQL statement.
- */
-function insertChoice(owner, { month, kind, key, value }, overwrite) {
-  return {
-    sql: `INSERT INTO invoice_choices(owner_id,month,kind,choice_key,value) VALUES(?,?,?,?,?)
-      ON CONFLICT(owner_id,month,kind,choice_key) DO ${overwrite ? 'UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP' : 'NOTHING'}`,
-    args: [owner, month, kind, key, JSON.stringify(value)],
-  }
+function choiceAddress(owner, { month, kind, key }) {
+  return [owner, month, kind, key]
+}
+
+function importChoiceStatements(owner, choice) {
+  const address = choiceAddress(owner, choice)
+  const value = JSON.stringify(choice.value)
+  return [
+    {
+      sql: `INSERT INTO invoice_choice_conflicts(owner_id,month,kind,choice_key,proposed_value,source_id)
+        SELECT ?,?,?,?,?,? FROM invoice_choices WHERE owner_id=? AND month=? AND kind=? AND choice_key=? AND value!=?
+        ON CONFLICT(owner_id,source_id) DO NOTHING`,
+      args: [...address, value, 'import:' + JSON.stringify([choice.month, choice.kind, choice.key, choice.value]), ...address, value],
+    },
+    {
+      sql: 'INSERT INTO invoice_choices(owner_id,month,kind,choice_key,value) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING',
+      args: [...address, value],
+    },
+  ]
 }
 
 /**
  * The teacher's settings and per-month invoice choices, so they follow her to
  * any browser. Settings save with a version number: a save from an outdated
  * copy is refused with the current one, instead of overwriting newer changes.
- * Choices are one row each and last write wins.
+ * Choice revisions include clears so replay cannot resurrect a deleted value.
  * @param {object} db A libSQL client (db.js).
  * @returns {object} getAll, saveSettings, setChoice, importLocal and
  *   mergeChoices.
@@ -201,10 +225,12 @@ export function createSettingsRepository(db) {
    */
   async function read(tx, owner) {
     const row = await one(tx, 'SELECT doc,version FROM user_settings WHERE owner_id=?', [owner])
-    const choices = await query(tx, 'SELECT month,kind,choice_key,value FROM invoice_choices WHERE owner_id=? ORDER BY month,kind,choice_key', [owner])
+    const choices = await query(tx, 'SELECT month,kind,choice_key,value,revision FROM invoice_choices WHERE owner_id=? ORDER BY month,kind,choice_key', [owner])
+    const conflicts = await query(tx, 'SELECT id,month,kind,choice_key,proposed_value FROM invoice_choice_conflicts WHERE owner_id=? AND resolved_at IS NULL ORDER BY id', [owner])
     return {
+      conflicts: conflicts.map(c => ({ id: c.id, month: c.month, kind: c.kind, key: c.choice_key, value: JSON.parse(c.proposed_value) })),
       settings: row ? { doc: JSON.parse(row.doc), version: row.version } : null,
-      choices: choices.map(c => ({ month: c.month, kind: c.kind, key: c.choice_key, value: JSON.parse(c.value) })),
+      choices: choices.map(c => ({ month: c.month, kind: c.kind, key: c.choice_key, value: JSON.parse(c.value), revision: c.revision })),
     }
   }
 
@@ -246,19 +272,64 @@ export function createSettingsRepository(db) {
    * @param {object} input month, kind, key and value.
    * @returns {Promise<{saved: boolean}>} Acknowledgement.
    */
-  async function setChoice(owner, { month, kind, key, value }) {
+  async function writeChoice(tx, owner, { month, kind, key, value, baseRevision, operationId, conflictId, keepSaved, previousOperationId }) {
     requireChoiceKey({ month, kind, key })
-    if (value === null) {
-      await db.execute({ sql: 'DELETE FROM invoice_choices WHERE owner_id=? AND month=? AND kind=? AND choice_key=?', args: [owner, month, kind, key] })
-      return { saved: true }
+    if (value !== null) requireChoice(kind, value)
+    if (typeof operationId !== 'string' || !/^[\w-]{1,100}$/.test(operationId)) fail('Reload to edit monthly choices with a current operation ID.')
+    if (baseRevision !== null && (!Number.isSafeInteger(baseRevision) || baseRevision < 0)) fail('Invalid invoice choice revision.')
+    const input = JSON.stringify([month, kind, key, value, baseRevision, conflictId, keepSaved, previousOperationId])
+    const prior = await one(tx, 'SELECT input,outcome FROM invoice_choice_operations WHERE owner_id=? AND operation_id=?', [owner, operationId])
+    if (prior) {
+      if (prior.input !== input) fail('This choice operation ID belongs to different details.', 409)
+      return JSON.parse(prior.outcome)
     }
-    requireChoice(kind, value)
-    await db.execute({
-      sql: `INSERT INTO invoice_choices(owner_id,month,kind,choice_key,value) VALUES(?,?,?,?,?)
-        ON CONFLICT(owner_id,month,kind,choice_key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP`,
-      args: [owner, month, kind, key, JSON.stringify(value)],
-    })
-    return { saved: true }
+    const address = choiceAddress(owner, { month, kind, key })
+    const current = await one(tx, 'SELECT value,revision FROM invoice_choices WHERE owner_id=? AND month=? AND kind=? AND choice_key=?', address)
+    const revision = current?.revision ?? 0
+    const currentValue = current ? JSON.parse(current.value) : null
+    let expected = baseRevision
+    if (previousOperationId) {
+      const predecessor = await one(tx, 'SELECT input,outcome FROM invoice_choice_operations WHERE owner_id=? AND operation_id=?', [owner, previousOperationId])
+      if (!predecessor || JSON.stringify(JSON.parse(predecessor.input).slice(0, 3)) !== JSON.stringify([month, kind, key])) fail('Earlier choice edit is still pending.', 409)
+      const outcome = JSON.parse(predecessor.outcome)
+      expected = outcome.saved ? outcome.choice.revision : -1
+    }
+    if (conflictId !== undefined) {
+      const conflict = await one(tx, 'SELECT proposed_value FROM invoice_choice_conflicts WHERE owner_id=? AND month=? AND kind=? AND choice_key=? AND id=? AND resolved_at IS NULL', [...address, conflictId])
+      if (!conflict) fail('This choice has already been reviewed. Reload the saved choices.', 409)
+      if (revision !== expected) fail('The saved choice changed. Reload and compare the values again.', 409)
+      if (!keepSaved && conflict.proposed_value !== JSON.stringify(value)) fail('Review the original choice before applying it.', 409)
+      await tx.execute({ sql: 'UPDATE invoice_choice_conflicts SET resolved_at=CURRENT_TIMESTAMP WHERE owner_id=? AND id=?', args: [owner, conflictId] })
+    }
+    let choice = { month, kind, key, value: currentValue, revision }
+    let saved = true
+    if (!keepSaved && (value !== null || currentValue !== null) && JSON.stringify(value) !== JSON.stringify(currentValue)) {
+      if ((expected ?? 0) !== revision) {
+        saved = false
+        await tx.execute({ sql: 'INSERT INTO invoice_choice_conflicts(owner_id,month,kind,choice_key,proposed_value,source_id) VALUES(?,?,?,?,?,?)', args: [...address, JSON.stringify(value), 'edit:' + operationId] })
+      } else {
+        choice = { ...choice, value, revision: revision + 1 }
+        await tx.execute({
+          sql: `INSERT INTO invoice_choices(owner_id,month,kind,choice_key,value,revision) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(owner_id,month,kind,choice_key) DO UPDATE SET value=excluded.value,revision=excluded.revision,updated_at=CURRENT_TIMESTAMP`,
+          args: [...address, JSON.stringify(value), choice.revision],
+        })
+      }
+    } else if (!keepSaved && value === null && !current && (expected ?? 0) === 0) {
+      // A clear of a missing value must also establish a revision.
+      choice = { ...choice, revision: 1 }
+      await tx.execute({ sql: "INSERT INTO invoice_choices(owner_id,month,kind,choice_key,value,revision) VALUES(?,?,?,?,'null',1)", args: address })
+    }
+    const outcome = { operationId, saved, choice }
+    await tx.execute({ sql: 'INSERT INTO invoice_choice_operations(owner_id,operation_id,input,outcome) VALUES(?,?,?,?)', args: [owner, operationId, input, JSON.stringify(outcome)] })
+    return outcome
+  }
+
+  async function setChoice(owner, choice) {
+    return transaction(db, async tx => ({
+      ...await writeChoice(tx, owner, choice),
+      ...await read(tx, owner),
+    }))
   }
 
   /**
@@ -279,9 +350,9 @@ export function createSettingsRepository(db) {
     return transaction(db, async tx => {
       if (await one(tx, 'SELECT 1 AS found FROM user_settings WHERE owner_id=?', [owner])) return { imported: false, skipped: 0, ...await read(tx, owner) }
       const statements = [{ sql: 'INSERT INTO user_settings(owner_id,doc,version) VALUES(?,?,1)', args: [owner, JSON.stringify(cleaned.doc)] }]
-      for (const c of valid) statements.push(insertChoice(owner, c, false))
+      for (const c of valid) statements.push(...importChoiceStatements(owner, c))
       await tx.batch(statements)
-      return { imported: true, skipped: skipped + cleaned.skipped, ...await read(tx, owner) }
+      return { imported: true, skipped: skipped + cleaned.skipped, priceChanges: cleaned.changes, ...await read(tx, owner) }
     })
   }
 
@@ -295,16 +366,18 @@ export function createSettingsRepository(db) {
    * @returns {Promise<object>} skipped (rows left out), plus getAll().
    */
   async function mergeChoices(owner, { choices = [], overwrite = false }) {
-    const clears = overwrite && Array.isArray(choices) ? choices.filter(c => c?.value === null) : []
-    const { valid, skipped } = validChoices(Array.isArray(choices) ? choices.filter(c => c?.value !== null) : choices)
-    const removable = clears.filter(c => { try { requireChoiceKey(c); return true } catch { return false } })
+    if (overwrite) {
+      if (!Array.isArray(choices) || choices.length > 40) fail('Provide at most 40 queued choice operations.')
+      return transaction(db, async tx => {
+        const acknowledgements = []
+        for (const choice of choices) acknowledgements.push(await writeChoice(tx, owner, choice))
+        return { acknowledgements, skipped: 0, ...await read(tx, owner) }
+      })
+    }
+    const { valid, skipped } = validChoices(choices)
     return transaction(db, async tx => {
-      const statements = [
-        ...removable.map(c => ({ sql: 'DELETE FROM invoice_choices WHERE owner_id=? AND month=? AND kind=? AND choice_key=?', args: [owner, c.month, c.kind, c.key] })),
-        ...valid.map(c => insertChoice(owner, c, overwrite)),
-      ]
-      if (statements.length) await tx.batch(statements)
-      return { skipped: skipped + clears.length - removable.length, ...await read(tx, owner) }
+      if (valid.length) await tx.batch(valid.flatMap(choice => importChoiceStatements(owner, choice)))
+      return { skipped, ...await read(tx, owner) }
     })
   }
 

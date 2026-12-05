@@ -174,35 +174,3 @@ async function createVerifiedLink({ amount, webhookUrl, apiKey, linkSecret, base
 
   return { link: await wrapPaymentLink({ growUrl: link, title, image, baseUrl, secret: linkSecret }) }
 }
-
-/**
- * Authenticate once, then keep each item's failure independent.
- * @param {object} options items (createPaymentLink fields each) plus auth and
- *   server config.
- * @returns {Promise<{results: object[]}>} One `{link}` or `{error, retryable}`
- *   per item, in input order.
- */
-export async function createPaymentLinks({ items, accessToken, allowedEmail, clientId, webhookUrl, apiKey, linkSecret, baseUrl, fetchImpl = fetch }) {
-  await verifyCaller(accessToken, { allowedEmail, clientId, fetchImpl })
-  if (!Array.isArray(items) || items.length < 1 || items.length > 40) {
-    throw new ServiceError(400, 'Provide between 1 and 40 payment requests.')
-  }
-  const results = new Array(items.length)
-  let index = 0
-  /**
-   * Takes the next item until none are left.
-   * @returns {Promise<void>}
-   */
-  async function worker() {
-    while (index < items.length) {
-      const i = index++
-      try {
-        results[i] = await createVerifiedLink({ ...items[i], webhookUrl, apiKey, linkSecret, baseUrl, fetchImpl })
-      } catch (err) {
-        results[i] = { error: err instanceof ServiceError ? err.message : 'Unexpected server error.', retryable: !!err.retryable }
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(6, items.length) }, worker))
-  return { results }
-}

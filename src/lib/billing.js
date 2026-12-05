@@ -109,6 +109,7 @@ export function paymentStatus(student, month) {
   if (student.legacy?.length) return { status: 'check', detail: COPY.detail.oldLink }
   if (student.reviewRequests?.length) return { status: 'check', detail: COPY.detail.linkReview }
   if (student.hold) return { status: 'check', detail: COPY.detail.onHold }
+  if (student.request?.state && student.request.state !== 'ready') return { status: 'check', detail: COPY.detail.linkReview }
   const current = student.invoices.find(i => i.month === month)
   if (student.remainingAgorot > 0) {
     if (student.priorAgorot > 0) return { status: 'overdue', detail: overdueDetail(student, month) }

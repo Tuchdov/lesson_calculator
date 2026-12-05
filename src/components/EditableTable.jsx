@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { validateIsraeliPhone, buildPaymentMessage, buildWhatsAppUrl } from '../lib/whatsapp.js'
-import { hasFullName, invoiceRecord, invoiceRecordNames, isValidAmount } from '../lib/payments.js'
+import { hasFullName, invoiceRecord, invoiceRecordNames, isValidAmount, usableBillingLink } from '../lib/payments.js'
 import { BillingActions } from './BillingActions.jsx'
 import { formatMoney, paymentStatus } from '../lib/billing.js'
 import { COPY } from '../lib/copy.js'
@@ -158,17 +158,12 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   const link = billing?.rowLink?.(row, details)
   const student = row.billingStudent
   const request = student?.request
-  // A link made with another payer, phone, profile or invoice text is stale,
-  // like a link for another amount (the ledger's revision). A request saved
-  // before its inputs were recorded uses the defaults (payments.js
-  // isEntryUsable).
-  const inputsMatch = !request?.inputs || !link || request.inputs === link.inputs
-  const linkUsable = !!request?.reusable && !!request.link && inputsMatch
+  const linkUsable = !!usableBillingLink(request, link?.inputs)
   // An existing link that can't be sent must be closed in Grow (Manage
   // payments) before another is prepared; the ledger allows one at a time.
   const linkNeedsClosing = !!request && !linkUsable
   const saved = !!student && (student.currentVersion !== null ? student.currentAgorot === Math.round(roundedAmount * 100) : row.billing_only)
-  const collectionReady = saved && billing?.data?.mode === 'live' && !billing.data.recovery && !billing.loading && !billing.aliasesConflict && !student.hold && !student.pending.length && student.remainingAgorot > 0
+  const collectionReady = saved && billing?.data?.mode === 'live' && !billing.data.recovery && !billing.loading && !billing.error && !billing.collectionBlocked && !billing.aliasesConflict && !student.hold && !student.pending.length && student.remainingAgorot > 0
   // Mint progress lives in App (prepareStatus), so it survives page switches.
   const busy = batchState === 'loading' || !!billing?.loading
   const errorMessage = batchState?.error || null
@@ -326,8 +321,11 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     }
   }
 
-  const handleSave = () => {
-    if (editLocked) return
+  const [savingPrice, setSavingPrice] = useState(false)
+  const [priceError, setPriceError] = useState(null)
+
+  const handleSave = async () => {
+    if (editLocked || savingPrice) return
     const parsed = {}
     for (const d of DURATION_COLS) {
       const v = parseFloat(draft?.[d])
@@ -344,8 +342,16 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     // A rate saved under other spellings of this student moves with it, so the
     // spellings don't end up with two different prices (a name conflict).
     const priced = row.name_conflicts?.length ? [] : (row.aliases ?? []).filter(a => customPrices?.[a])
-    onCustomPriceChange?.([row.student, ...priced], update)
-    setEditing(false)
+    setPriceError(null)
+    setSavingPrice(true)
+    try {
+      await onCustomPriceChange?.([row.student, ...priced], update)
+      setEditing(false)
+    } catch (error) {
+      setPriceError(error.message)
+    } finally {
+      setSavingPrice(false)
+    }
   }
 
   const isExpanded = expandedRow === row.student
@@ -629,8 +635,9 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
           ) : editing ? (
             <div className={styles.amountEditRow}>
               <span className={styles.amountValue}>₪{roundedAmount}</span>
-              <button className={styles.miniSave} onClick={handleSave} title="Save price">✓</button>
-              <button className={styles.miniCancel} onClick={() => setEditing(false)} title="Cancel">✕</button>
+              <button className={styles.miniSave} onClick={handleSave} title="Save price" disabled={savingPrice}>✓</button>
+              <button className={styles.miniCancel} onClick={() => { setEditing(false); setPriceError(null) }} title="Cancel" disabled={savingPrice}>✕</button>
+              {priceError && <span role="alert" className={styles.phoneErrorMsg}>{priceError}</span>}
             </div>
           ) : (
             <span
@@ -675,7 +682,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
               <button className={styles.waChipReady} onClick={handleSendClick} disabled={busy || sendBlocked || !collectionReady} title={sendHint}>📱 שלח</button>
             </span>
           ) : linkNeedsClosing ? (
-            <span className={`${styles.waChipMissing} ${styles.waChipStatic}`} title={inputsMatch ? 'This link needs review. Resolve it in Grow under Manage payments before preparing another.' : 'Payment details changed since this link was made. Close it in Grow and record that under Manage payments before preparing another.'}>
+            <span className={`${styles.waChipMissing} ${styles.waChipStatic}`} title={request.inputs && request.inputs === link?.inputs ? 'This link needs review. Resolve it in Grow under Manage payments before preparing another.' : 'Payment details changed since this link was made. Close it in Grow and record that under Manage payments before preparing another.'}>
               ⚠️ קישור קיים
             </span>
           ) : (

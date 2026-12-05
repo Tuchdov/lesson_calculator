@@ -43,10 +43,41 @@ test('migrations are repeatable, detect changed versions, and rollback a failed 
   const { db } = await setup(t)
   const migrations = await readMigrations()
   await migrate(db, migrations)
-  await assert.rejects(migrate(db, [{ ...migrations[0], checksum: 'changed' }]), /modified/)
-  await assert.rejects(migrate(db, [...migrations, { version: 5, checksum: 'bad', sql: 'CREATE TABLE should_rollback(id TEXT); INSERT INTO nonexistent VALUES(1)' }]))
+  const altered = migrations.map((migration, i) => i === 0 ? { ...migration, checksum: 'changed' } : migration)
+  await assert.rejects(migrate(db, altered), /modified/)
+  const version = Math.max(...migrations.map(migration => migration.version)) + 1
+  await assert.rejects(migrate(db, [...migrations, { version, checksum: 'bad', sql: 'CREATE TABLE should_rollback(id TEXT); INSERT INTO nonexistent VALUES(1)' }]), /no such table: nonexistent/)
   assert.equal(await one(db, "SELECT name FROM sqlite_master WHERE name='should_rollback'"), null)
-  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM schema_migrations')).n, 4)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM schema_migrations')).n, migrations.length)
+  await migrate(db, [...migrations, { version, checksum: 'trigger', sql: `
+    CREATE TABLE trigger_test(id INTEGER);
+    CREATE TRIGGER test_trigger AFTER INSERT ON trigger_test WHEN NEW.id=1
+    BEGIN INSERT INTO trigger_test VALUES(2); INSERT INTO trigger_test VALUES(3); END;
+    INSERT INTO trigger_test VALUES(1);
+  ` }])
+  assert.deepEqual((await query(db, 'SELECT id FROM trigger_test ORDER BY id')).map(row => row.id), [1, 2, 3])
+})
+
+test('upgrading schema 004 preserves the primary result, surviving conflict and existing invoices', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lesson-ledger-upgrade-'))
+  const db = createDatabase({ url: `file:${join(directory, 'billing.db')}` })
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
+  const migrations = await readMigrations()
+  await migrate(db, migrations.slice(0, 4))
+  await db.execute({ sql: 'INSERT INTO students(id,owner_id,display_name,revision) VALUES(?,?,?,1)', args: ['legacy-student', owner, 'Alice Smith'] })
+  await db.execute({ sql: 'INSERT INTO invoices(id,owner_id,student_id,month,charge_agorot,snapshot) VALUES(?,?,?,?,?,?)', args: ['legacy-invoice', owner, 'legacy-student', '2026-08', 30000, '{"version":1}'] })
+  const secondary = { ...result, processId: 'legacy-secondary', link: 'https://pay.example/secondary' }
+  await db.execute({
+    sql: `INSERT INTO payment_requests(id,owner_id,student_id,request_id,payload_hash,snapshot,revision,amount_agorot,month,state,environment,merchant,process_id,process_token,url,conflict_result)
+      VALUES(?,?,?,?,?,?,?,?,?,'needs_review',?,?,?,?,?,?)`,
+    args: ['legacy-request', owner, 'legacy-student', 'client-request', 'hash', '[]', 1, 30000, '2026-08', options.environment, options.merchant, result.processId, result.processToken, result.link, JSON.stringify(secondary)],
+  })
+  await migrate(db, migrations)
+  const repo = createBillingRepository(db, options)
+  const [student] = (await repo.getBilling(owner, '2026-08')).students
+  assert.deepEqual(student.request.processIds, [result.processId, secondary.processId])
+  assert.equal(student.remainingAgorot, 30000)
+  assert.equal((await one(db, 'SELECT snapshot FROM invoices')).snapshot, '{"version":1}')
 })
 
 test('partial payments carry once across months and never create a duplicated charge', async t => {
@@ -143,18 +174,27 @@ test('principal, allocations and acknowledgement jobs roll back together on fail
   const report = await one(db, 'SELECT id FROM payment_events')
   // Inject a real constraint failure at the final acknowledgement insert.
   await db.execute("CREATE TRIGGER fail_approval BEFORE INSERT ON integration_jobs WHEN NEW.operation='approve' BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
-  await assert.rejects(repo.confirmEvent(owner, { eventId: report.id, month: '2026-08', evidence: 'Dashboard verified transaction' }))
+  await assert.rejects(repo.confirmEvent(owner, { eventId: report.id, month: '2026-08', evidence: 'Dashboard verified transaction' }), /injected failure/)
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_allocations')).n, 0)
   assert.equal((await one(db, 'SELECT state FROM payment_events')).state, 'reported')
+  assert.equal((await one(db, "SELECT COUNT(*) AS n FROM integration_jobs WHERE operation='approve'")).n, 0)
+  assert.equal((await one(db, 'SELECT purge_after FROM integration_payloads')).purge_after, null)
+  await db.execute('DROP TRIGGER fail_approval')
+  await repo.confirmEvent(owner, { eventId: report.id, month: '2026-08', evidence: 'Dashboard verified transaction' })
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_allocations')).n, 1)
 })
 
 test('intake rolls back receipt and encrypted payload when job insertion fails', async t => {
   const { events, db } = await setup(t)
   await db.execute("CREATE TRIGGER fail_job BEFORE INSERT ON integration_jobs BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
-  await assert.rejects(events.receive(notification()))
+  await assert.rejects(events.receive(notification()), /injected failure/)
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_events')).n, 0)
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM integration_payloads')).n, 0)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM integration_jobs')).n, 0)
+  await db.execute('DROP TRIGGER fail_job')
+  await events.receive(notification())
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM integration_jobs')).n, 1)
 })
 
 test('reversals consume excess first, then reopen original invoices, and are idempotent', async t => {
@@ -333,12 +373,17 @@ test('restoring an older snapshot blocks creation even though its request dedupl
 test('invalid months cannot commit payments and foreign keys reject cross-owner allocations', async t => {
   const { repo, events, db } = await setup(t)
   const s = await save(repo)
-  const r = await ready(repo, s)
+  await ready(repo, s)
   await events.receive(notification(), { authenticated: true })
   const event = await one(db, 'SELECT id FROM payment_events')
   await assert.rejects(repo.confirmEvent(owner, { eventId: event.id, month: 'bad', evidence: 'Verified in Grow dashboard' }), /month/)
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
-  await assert.rejects(db.execute({ sql: 'INSERT INTO payments(id,owner_id,student_id,source,identity,amount_agorot,evidence,request_id) VALUES(?,?,?,?,?,?,?,?)', args: [crypto.randomUUID(), 'other@example.com', s.id, 'cash', 'some-id', 100, 'Checked', r.id] }), /FOREIGN KEY/)
+  await repo.confirmEvent(owner, { eventId: event.id, month: '2026-08', evidence: 'Verified in Grow dashboard' })
+  const payment = await one(db, 'SELECT id FROM payments WHERE owner_id=?', [owner])
+  const other = await repo.saveMonth('other@example.com', { month: '2026-08', entries: [{ student: 'Bob Jones', version: null, chargeAgorot: 100 }] })
+  const sql = 'INSERT INTO payment_allocations(id,owner_id,student_id,payment_id,invoice_id,agorot) VALUES(?,?,?,?,?,?)'
+  await assert.rejects(db.execute({ sql, args: [crypto.randomUUID(), owner, s.id, payment.id, other.students[0].invoices[0].id, 1] }), /FOREIGN KEY/)
+  await db.execute({ sql, args: [crypto.randomUUID(), owner, s.id, payment.id, s.invoices[0].id, 1] })
 })
 
 test('a late provider result after a reviewed cancellation holds collection, even if another request exists', async t => {
@@ -356,7 +401,7 @@ test('a late provider result after a reviewed cancellation holds collection, eve
   s = (await repo.getBilling(owner, '2026-08')).students[0]
   assert.ok(s.hold)
   assert.equal(s.request.reusable, false)
-  await assert.rejects(repo.claimRequest(owner, input(s)), /Conflicting/)
+  await assert.rejects(repo.claimRequest(owner, input(s)), /stale|Conflicting/)
   assert.equal(s.reviewRequests[0].id, old.id)
   await repo.closeRequest(owner, { requestId: old.id, revision: s.revision, month: '2026-08', providerClosed: true, dispatchSettled: true, evidence: 'Unexpected late link checked and closed in Grow; Make execution finished' })
   assert.equal((await repo.getBilling(owner, '2026-08')).students[0].hold, null)
@@ -555,4 +600,164 @@ test('saved calculations may add review extras and rounding, but must still add 
   await repo.saveMonth(owner, { month: '2026-08', entries: [{ student: 'Alice Smith', chargeAgorot: 29100, calculation }] })
   await assert.rejects(repo.saveMonth(owner, { month: '2026-08', entries: [{ student: 'Bob Jones', chargeAgorot: 29200, calculation }] }), /does not match/)
   await assert.rejects(repo.saveMonth(owner, { month: '2026-08', entries: [{ student: 'Bob Jones', chargeAgorot: 20000, calculation: { ...calculation, extraAgorot: -5000 } }] }), /Invalid amount/)
+})
+
+test('provider result history keeps all processes and preserves each reviewed replay', async t => {
+  const { db, repo, events } = await setup(t)
+  let student = await save(repo)
+  const first = await repo.claimRequest(owner, input(student))
+  const second = { ...result, processId: 'result-b', link: 'https://pay.example/b' }
+  const third = { ...result, processId: 'result-c', link: 'https://pay.example/c' }
+  const b = notification({ paymentLinkProcessId: second.processId })
+  const c = notification({ paymentLinkProcessId: third.processId })
+  await events.receive(b, { authenticated: true })
+  await repo.completeRequest(first.id, result)
+  await repo.completeRequest(first.id, second)
+  await repo.completeRequest(first.id, third)
+  await events.receive(c, { authenticated: true })
+  student = (await repo.getBilling(owner, '2026-08')).students[0]
+  assert.deepEqual(student.request.processIds, [result.processId, second.processId, third.processId])
+  assert.equal(student.pending.length, 2)
+  const evidence = 'Checked each process and the original receipt in Grow'
+  await repo.resolveEvent(owner, { eventId: student.pending[0].id, month: '2026-08', evidence })
+  await assert.rejects(repo.confirmEvent(owner, { eventId: student.pending[0].id, month: '2026-08', evidence }), /dismissed/)
+  await repo.confirmEvent(owner, { eventId: student.pending[1].id, month: '2026-08', evidence })
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 1)
+  assert.equal((await one(db, "SELECT COUNT(*) AS n FROM payment_events WHERE state='dismissed'")).n, 1)
+  assert.ok((await one(db, 'SELECT p.purge_after FROM integration_payloads p JOIN payment_events e ON e.id=p.id WHERE e.state=\'dismissed\'')).purge_after)
+  for (const process of student.request.results) {
+    const view = await repo.getBilling(owner, '2026-08')
+    await repo.closeRequest(owner, {
+      requestId: first.id, resultId: process.id, revision: view.students[0].revision, month: '2026-08',
+      providerClosed: true, dispatchSettled: true, evidence,
+    })
+  }
+  const cleared = (await repo.getBilling(owner, '2026-08')).students[0]
+  await repo.completeRequest(first.id, third)
+  const replayed = (await repo.getBilling(owner, '2026-08')).students[0]
+  assert.equal(replayed.revision, cleared.revision)
+  assert.equal(replayed.hold, null)
+  assert.equal(replayed.request, null)
+  const late = await repo.completeRequest(first.id, { ...third, processId: 'result-d' })
+  assert.equal(late.state, 'needs_review')
+  assert.ok((await repo.getBilling(owner, '2026-08')).students[0].hold)
+})
+
+test('a payment during Make processing leaves the new Grow link held and unsendable', async t => {
+  const { repo, db } = await setup(t)
+  const student = await save(repo)
+  const payload = input(student)
+  const response = await prepareDurableLink(repo, owner, payload, {
+    webhookUrl: 'https://make.example/create', apiKey: 'test-key',
+    fetchImpl: async () => {
+      await repo.recordManual(owner, { studentId: student.id, revision: student.revision, month: '2026-08', actionId: 'cash-now', source: 'cash', amountAgorot: 10000, evidence: 'Received cash during Make call' })
+      return { ok: true, json: async () => ({ status: 1, data: { url: result.link, paymentLinkProcessId: result.processId, paymentLinkProcessToken: result.processToken } }) }
+    },
+  })
+  assert.equal(response.link, null)
+  assert.match(response.error, /after billing changed/)
+  const row = (await repo.getBilling(owner, '2026-08')).students[0]
+  assert.equal(row.request.link, null)
+  assert.deepEqual(row.request.processIds, [result.processId])
+  assert.equal((await one(db, 'SELECT holds_slot FROM payment_requests')).holds_slot, 1)
+  const retry = await prepareDurableLink(repo, owner, payload, { webhookUrl: 'https://make.example/create', apiKey: 'test-key', fetchImpl: () => assert.fail('must not dispatch') })
+  assert.equal(retry.state, 'needs_review')
+  assert.equal(retry.link, null)
+})
+
+test('an ambiguous process is retained for reconciliation and an unmatched receipt can be retired', async t => {
+  const { repo, events, db } = await setup(t)
+  const first = await ready(repo, await save(repo))
+  const second = await repo.claimRequest(owner, input(await save(repo, '2026-08', 30000, 'Bob Jones')))
+  await events.receive(notification(), { authenticated: true })
+  await repo.completeRequest(second.id, result)
+  await events.receive(notification({ transactionId: 'second-receipt' }), { authenticated: true })
+  let billing = await repo.getBilling(owner, '2026-08')
+  assert.equal(billing.unmatchedReports, 2)
+  assert.ok(billing.students.every(student => student.hold && !student.request.reusable))
+  assert.deepEqual((await query(db, 'SELECT request_id FROM payment_events')).map(row => row.request_id), [null, null])
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_request_results WHERE request_id IN (?,?)', [first.id, second.id])).n, 2)
+  await repo.resolveEvent(owner, { eventId: billing.unmatchedReceipts[0].id, month: '2026-08', evidence: 'Reviewed the ambiguous receipt directly in Grow' })
+  await events.receive(notification(), { authenticated: true })
+  billing = await repo.getBilling(owner, '2026-08')
+  assert.equal(billing.unmatchedReports, 1)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_event_resolutions')).n, 1)
+})
+
+test('link dispatch that runs out of time during the claim can retry safely', async t => {
+  const { repo, db } = await setup(t)
+  const payload = input(await save(repo))
+  let clock = 1000
+  const slow = { ...repo, async claimRequest(...args) {
+    const request = await repo.claimRequest(...args)
+    clock = 45000
+    return request
+  } }
+  const options = { now: () => clock, deadline: 60000, webhookUrl: 'https://make.example/create', apiKey: 'test-key', fetchImpl: () => assert.fail('too late to dispatch') }
+  const response = await prepareDurableLink(slow, owner, payload, options)
+  assert.equal(response.state, 'deferred')
+  assert.equal((await one(db, 'SELECT holds_slot FROM payment_requests')).holds_slot, 0)
+  clock = 1000
+  const retry = await prepareDurableLink(repo, owner, payload, {
+    ...options, fetchImpl: async () => ({ ok: true, json: async () => ({ status: 1, data: { url: result.link, paymentLinkProcessId: result.processId, paymentLinkProcessToken: result.processToken } }) }),
+  })
+  assert.equal(retry.state, 'ready')
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_requests')).n, 1)
+})
+
+test('expiry sweep leaves an active approval alone and a failed acknowledgement write only retries locally', async t => {
+  let clock = Date.now()
+  const { repo, events, db } = await setup(t, { now: () => clock })
+  await ready(repo, await save(repo))
+  await events.receive(notification(), { authenticated: true })
+  const payload = await one(db, 'SELECT id,expires_at FROM integration_payloads')
+  await repo.confirmEvent(owner, { eventId: payload.id, month: '2026-08', evidence: 'Confirmed the receipt in Grow' })
+  clock = payload.expires_at - 100
+  let calls = 0
+  let writeFailed = false
+  const unstableDb = {
+    execute: db.execute.bind(db),
+    async transaction(...args) {
+      const tx = await db.transaction(...args)
+      const execute = tx.execute.bind(tx)
+      tx.execute = statement => {
+        if (!writeFailed && statement.args?.[0] === 'done') {
+          writeFailed = true
+          throw new Error('injected completion write failure')
+        }
+        return execute(statement)
+      }
+      return tx
+    },
+  }
+  const worker = createPaymentEvents(unstableDb, {
+    ...options, now: () => clock, operationsUrl: 'https://make.example/operations',
+    fetchImpl: async (_url, request) => {
+      calls++
+      clock += 200
+      await events.runJobs()
+      assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='approve'")).state, 'running')
+      const { jobId } = JSON.parse(request.body)
+      return { ok: true, json: async () => ({ version: 1, action: 'approve', jobId, approved: true }) }
+    },
+  })
+  await worker.runJobs()
+  assert.ok(writeFailed)
+  assert.equal(calls, 1)
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='approve'")).state, 'done')
+})
+
+test('an eligible pending approval that already expired never dispatches', async t => {
+  let clock = Date.now()
+  const { repo, events, db } = await setup(t, { now: () => clock, operationsUrl: 'https://make.example/operations', fetchImpl: () => assert.fail('expired payload dispatched') })
+  await ready(repo, await save(repo))
+  await events.receive(notification(), { authenticated: true })
+  const payload = await one(db, 'SELECT id,expires_at FROM integration_payloads')
+  await repo.confirmEvent(owner, { eventId: payload.id, month: '2026-08', evidence: 'Confirmed the receipt in Grow' })
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='approve'")).state, 'pending')
+  clock = payload.expires_at
+  await events.runJobs()
+  const job = await one(db, "SELECT state,error FROM integration_jobs WHERE operation='approve'")
+  assert.equal(job.state, 'needs_review')
+  assert.match(job.error, /expired/)
 })

@@ -43,10 +43,10 @@ test('billing and settings accept newer schemas and refuse missing required migr
   await assert.rejects(storageRuntime(), err => err.status === 503)
   await migrate(db, await readMigrations())
   await db.execute("UPDATE billing_control SET environment='sandbox',merchant='schema-test'")
-  await db.execute("INSERT INTO schema_migrations(version,checksum) VALUES(5,'future-addition')")
+  await db.execute("INSERT INTO schema_migrations(version,checksum) VALUES(999,'future-addition')")
   assert.ok((await storageRuntime()).settings)
   assert.ok((await runtime()).repository)
-  await db.execute('DELETE FROM schema_migrations WHERE version>=4')
+  await db.execute('DELETE FROM schema_migrations WHERE version=4')
   await assert.rejects(storageRuntime(), err => err.status === 503)
   await assert.rejects(runtime(), err => err.status === 503)
 })
@@ -60,7 +60,7 @@ test('real API adapters authenticate batches once, persist results, and protect 
   const environment = {
     TURSO_DATABASE_URL: url, GROW_ENVIRONMENT: 'sandbox', GROW_MERCHANT_ID: 'api-test', BILLING_MODE: 'live',
     ALLOWED_EMAIL: 'teacher@example.com', VITE_GOOGLE_CLIENT_ID: 'client-123', MAKE_WEBHOOK_URL: 'https://make.example/create',
-    MAKE_API_KEY: 'create-api-key', MAKE_RESULT_SECRET: 'r'.repeat(32), MAKE_NOTIFY_SECRET: 'n'.repeat(32), PAYMENT_JOBS_SECRET: 'j'.repeat(32),
+    MAKE_API_KEY: 'create-api-key', PAY_LINK_SECRET: 'link-secret', BILLING_PUBLIC_ORIGIN: 'https://billing.example', MAKE_RESULT_SECRET: 'r'.repeat(32), MAKE_NOTIFY_SECRET: 'n'.repeat(32), PAYMENT_JOBS_SECRET: 'j'.repeat(32),
     PAYMENT_PAYLOAD_KEY: Buffer.alloc(32, 8).toString('base64'),
   }
   const previous = {}
@@ -74,23 +74,26 @@ test('real API adapters authenticate batches once, persist results, and protect 
   t.mock.method(globalThis, 'fetch', async (uri, request) => {
     if (uri.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
       googleCalls++
-      return { ok: true, json: async () => ({ email: environment.ALLOWED_EMAIL, aud: environment.VITE_GOOGLE_CLIENT_ID, expires_in: 3600 }) }
+      return { ok: true, json: async () => ({ email: environment.ALLOWED_EMAIL, aud: environment.VITE_GOOGLE_CLIENT_ID, email_verified: 'true', expires_in: 3600 }) }
     }
     assert.equal(uri, environment.MAKE_WEBHOOK_URL)
     const body = JSON.parse(request.body)
     assert.equal(body.amount, body.amount_agorot / 100)
     assert.equal(body.billing_reference, body.request_id)
     makeCalls++
-    return { ok: true, json: async () => ({ status: 1, data: { url: `https://pay.example/${makeCalls}`, paymentLinkProcessId: `process${makeCalls}`, paymentLinkProcessToken: 'process-token' } }) }
+    const index = body.student_name === 'Alice Smith' ? 1 : 2
+    return { ok: true, json: async () => ({ status: 1, data: { url: `https://pay.grow.link/result${index}`, paymentLinkProcessId: `process${index}`, paymentLinkProcessToken: 'process-token' } }) }
   })
-  const headers = { authorization: 'Bearer test-token' }
+  const headers = { authorization: 'Bearer test-token', 'x-forwarded-host': 'untrusted.example' }
   const items = data.students.map(s => ({ studentId: s.id, revision: s.revision, requestId: crypto.randomUUID(), month: '2026-08', studentName: s.name, phone: '0501234567', amount: 1 }))
   let response = await invoke(createLink, { headers, body: { items } })
   assert.equal(response.statusCode, 200)
   assert.equal(googleCalls, 1)
   assert.equal(makeCalls, 2)
-  assert.deepEqual(response.body.results.map(r => r.amountAgorot).sort(), [30000, 40000])
+  assert.deepEqual(response.body.results.map(r => r.amountAgorot), [30000, 40000])
   assert.equal(response.headers['Cache-Control'], 'no-store')
+  assert.ok(response.body.results.every(r => r.link.startsWith('https://billing.example/api/pay?')))
+  assert.equal((await one(db, 'SELECT COUNT(DISTINCT process_id) AS n FROM payment_requests')).n, 2)
   response = await invoke(createLink, { headers, body: { items } })
   assert.equal(googleCalls, 2)
   assert.equal(makeCalls, 2)
@@ -115,6 +118,26 @@ test('real API adapters authenticate batches once, persist results, and protect 
   assert.equal(anonymous.statusCode, 200)
   assert.equal((await one(db, "SELECT request_id FROM payment_events WHERE transaction_id='anonymous1'")).request_id, null)
   assert.equal((await invoke(notify, { body, headers: notifyHeaders })).statusCode, 503)
+  const oldTab = await invoke(createLink, { headers, body: { amount: 300, studentName: 'Alice Smith', phone: '0501234567', month: '2026-08' } })
+  assert.equal(oldTab.statusCode, 400)
+  assert.match(oldTab.body.error, /Reload/)
+  assert.equal(makeCalls, 2)
+  const saveBatch = (month, batchId, entries) => invoke(billing, { headers, body: { action: 'saveMonth', month, batchId, entries } })
+  const invoiceEntries = Array.from({ length: 101 }, (_, i) => ({ student: `New Student ${i}`, studentId: null, version: null, chargeAgorot: 100 }))
+  await db.execute("CREATE TRIGGER fail_second_batch BEFORE INSERT ON students WHEN NEW.display_name='New Student 100' BEGIN SELECT RAISE(ABORT, 'injected second batch failure'); END")
+  assert.equal((await saveBatch('2026-09', 'first-batch', invoiceEntries.slice(0, 100))).body.savedBatchId, 'first-batch')
+  assert.equal((await saveBatch('2026-09', 'second-batch', invoiceEntries.slice(100))).statusCode, 500)
+  assert.equal((await one(db, "SELECT COUNT(*) AS n FROM invoices WHERE month='2026-09'")).n, 100)
+  await db.execute('DROP TRIGGER fail_second_batch')
+  assert.equal((await saveBatch('2026-09', 'first-batch', invoiceEntries.slice(0, 100))).body.savedBatchId, 'first-batch')
+  assert.equal((await saveBatch('2026-09', 'second-batch', invoiceEntries.slice(100))).body.savedBatchId, 'second-batch')
+  assert.equal((await one(db, "SELECT COUNT(*) AS n FROM invoices WHERE month='2026-09'")).n, 101)
+  const alias = { student: 'Changed Name', studentId: data.students[0].id, version: null, chargeAgorot: 100 }
+  await repo.addAlias(environment.ALLOWED_EMAIL, { alias: alias.student, studentId: alias.studentId, month: '2026-10' })
+  await repo.removeAlias(environment.ALLOWED_EMAIL, { alias: alias.student, studentId: alias.studentId, month: '2026-10' })
+  await repo.addAlias(environment.ALLOWED_EMAIL, { alias: alias.student, studentId: data.students[1].id, month: '2026-10' })
+  assert.equal((await saveBatch('2026-10', 'changed-alias', [alias])).statusCode, 409)
+  assert.equal((await one(db, "SELECT COUNT(*) AS n FROM invoices WHERE month='2026-10'")).n, 0)
   const accountMismatch = await invoke(billing, { method: 'GET', headers: { ...headers, 'x-billing-owner': 'old@example.com' }, query: { month: '2026-08' } })
   assert.equal(accountMismatch.statusCode, 409)
   const visible = await invoke(billing, { method: 'GET', headers, query: { month: '2026-08' } })
@@ -137,7 +160,7 @@ test('settings endpoint needs a Google sign-in for the same account, but not liv
   const previous = {}
   for (const [name, value] of Object.entries(environment)) { previous[name] = process.env[name]; if (value === undefined) delete process.env[name]; else process.env[name] = value }
   t.after(() => { for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value } })
-  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ email: 'teacher@example.com', aud: 'client-123', expires_in: 3600 }) }))
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ email: 'teacher@example.com', aud: 'client-123', email_verified: 'true', expires_in: 3600 }) }))
   const headers = { authorization: 'Bearer test-token', 'x-billing-owner': 'teacher@example.com' }
 
   assert.equal((await invoke(settings, { method: 'GET' })).statusCode, 401)
@@ -148,6 +171,27 @@ test('settings endpoint needs a Google sign-in for the same account, but not liv
   assert.equal(stale.statusCode, 409)
   assert.deepEqual(stale.body.current, { doc: { default_message: 'שלום' }, version: 1 })
   const read = await invoke(settings, { method: 'GET', headers })
-  assert.deepEqual(read.body, { settings: { doc: { default_message: 'שלום' }, version: 1 }, choices: [] })
+  assert.deepEqual(read.body, { settings: { doc: { default_message: 'שלום' }, version: 1 }, choices: [], conflicts: [] })
+  const edit = { month: '2026-08', kind: 'excluded', key: 'Dana', baseRevision: 0, operationId: 'first-operation', value: true }
+  assert.equal((await invoke(settings, { headers, body: { ...edit, action: 'setChoice' } })).body.choice.revision, 1)
+  const clear = { ...edit, baseRevision: 1, operationId: 'clear-operation', value: null }
+  assert.equal((await invoke(settings, { headers, body: { action: 'mergeChoices', overwrite: true, choices: [clear] } })).body.choices[0].value, null)
+  const replay = await invoke(settings, { headers, body: { ...edit, action: 'setChoice' } })
+  assert.equal(replay.body.choice.value, true)
+  assert.equal(replay.body.choices[0].value, null)
+  assert.equal(replay.body.choices[0].revision, 2)
   assert.equal((await invoke(settings, { headers, body: { action: 'dropTables' } })).statusCode, 400)
+})
+
+test('Google rejects unverified email and distinguishes outages from invalid tokens', async () => {
+  const { verifyCaller } = await import('../../src/api/verifyCaller.js')
+  const options = { allowedEmail: 'teacher@example.com', clientId: 'client-123' }
+  const body = { email: options.allowedEmail, aud: options.clientId, expires_in: '3600' }
+  for (const verification of [undefined, false, 'false', 1]) {
+    await assert.rejects(verifyCaller('token', { ...options, fetchImpl: async () => Response.json({ ...body, email_verified: verification }) }), { status: 403 })
+  }
+  for (const status of [429, 503]) {
+    await assert.rejects(verifyCaller('token', { ...options, fetchImpl: async () => new Response('', { status }) }), { status: 503, retryable: true })
+  }
+  await assert.rejects(verifyCaller('token', { ...options, fetchImpl: async () => ({ ok: true, json() { throw new DOMException('Timed out', 'AbortError') } }) }), { status: 503, retryable: true })
 })

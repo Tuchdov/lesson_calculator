@@ -1,3 +1,4 @@
+import { requestsForProcess } from './paymentResultMatching.js'
 import { transaction, query, one } from './db.js'
 import { ServiceError } from './serviceError.js'
 import { normalizeAlias, validateMonth } from '../lib/billing.js'
@@ -105,6 +106,10 @@ export async function digest(value) {
  *   "recovery") and now.
  * @returns {object} The repository's operations.
  */
+function reusableLink(request, student, month) {
+  return request?.state === 'ready' && request.holds_slot === 1 && request.revision === student.revision && request.month === month && !student.hold
+}
+
 export function createBillingRepository(db, { environment, merchant, mode = 'shadow', now = Date.now }) {
   if (!['sandbox', 'production'].includes(environment) || !merchant) fail('Configure the billing environment and merchant.', 503)
   const scope = ['grow', environment, merchant]
@@ -249,7 +254,9 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       const students = await query(tx, 'SELECT * FROM students WHERE owner_id=? ORDER BY display_name', [owner])
       const invoices = await query(tx, 'SELECT * FROM invoice_balances WHERE owner_id=? AND month<=? ORDER BY month,id', [owner, month])
       const aliases = await query(tx, 'SELECT * FROM student_aliases WHERE owner_id=?', [owner])
-      const legacy = await query(tx, 'SELECT id,student_id,month,amount_agorot FROM legacy_links WHERE owner_id=? AND reviewed=0', [owner])
+      const legacy = await query(tx, 'SELECT id,student_id,month,amount_agorot,url FROM legacy_links WHERE owner_id=? AND reviewed=0', [owner])
+      const results = await query(tx, `SELECT p.id,p.request_id,p.process_id,p.amount_agorot FROM payment_request_results p
+        JOIN payment_requests r ON r.id=p.request_id WHERE r.owner_id=? AND p.reviewed_at IS NULL ORDER BY p.id`, [owner])
       const requests = await query(tx, "SELECT * FROM payment_requests WHERE owner_id=? AND (holds_slot=1 OR state='needs_review')", [owner])
       const pending = await query(tx, `SELECT e.id,e.transaction_id,e.amount_agorot,e.status_code,e.state,e.supported,r.student_id
         FROM payment_events e JOIN payment_requests r ON r.id=e.request_id WHERE r.owner_id=? AND e.state NOT IN ('confirmed','dismissed')`, [owner])
@@ -257,32 +264,36 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       const notices = await query(tx, `SELECT j.id,j.operation,j.state,j.error,e.transaction_id FROM integration_jobs j
         JOIN payment_events e ON e.id=j.event_id JOIN payment_requests r ON r.id=e.request_id
         WHERE r.owner_id=? AND j.state='needs_review' ORDER BY j.rowid DESC LIMIT 50`, [owner])
-      const unmatched = await one(tx, 'SELECT COUNT(*) AS n FROM payment_events WHERE environment=? AND merchant=? AND request_id IS NULL', [environment, merchant])
+      const unmatched = await query(tx, `SELECT id,process_id,transaction_id,amount_agorot FROM payment_events
+        WHERE provider='grow' AND environment=? AND merchant=? AND request_id IS NULL
+        AND forwarding_authenticated=1 AND state='quarantined' ORDER BY received_at,id`, [environment, merchant])
       const control = await one(tx, 'SELECT * FROM billing_control WHERE id=1')
       return {
         mode, recovery: control?.mode !== 'normal' || mode === 'recovery', month, currency: 'ILS',
         capabilities: { automaticVerification: false, recoverByRequestId: false, deactivateLink: false },
         integrationNotices: notices.map(j => ({ id: j.id, operation: j.operation, transactionId: j.transaction_id, error: j.error })),
-        unmatchedReports: unmatched.n,
+        unmatchedReports: unmatched.length,
+        unmatchedReceipts: unmatched.map(e => ({ id: e.id, processId: e.process_id, transactionId: e.transaction_id, amountAgorot: e.amount_agorot })),
         students: students.map(s => {
           const bills = invoices.filter(i => i.student_id === s.id)
           const current = bills.find(i => i.month === month)
           const priorAgorot = bills.filter(i => i.month < month).reduce((n, i) => n + i.total_agorot - i.paid_agorot, 0)
           const request = requests.find(r => r.student_id === s.id && r.holds_slot === 1)
-          const processIds = r => [r.process_id, r.conflict_result ? JSON.parse(r.conflict_result).processId : null].filter(Boolean)
-          const reusable = request?.state === 'ready' && request.revision === s.revision && request.month === month && !s.hold
+          const unresolved = r => results.filter(p => p.request_id === r.id).map(p => ({ id: p.id, processId: p.process_id, amountAgorot: p.amount_agorot }))
+          const processIds = r => [...new Set(unresolved(r).map(p => p.processId))]
+          const reusable = reusableLink(request, s, month)
           return {
             id: s.id, name: s.display_name, revision: s.revision, hold: s.hold,
             aliases: aliases.filter(a => a.student_id === s.id).map(a => a.alias),
-            legacy: legacy.filter(l => l.student_id === s.id).map(l => ({ id: l.id, month: l.month, amountAgorot: l.amount_agorot })),
+            legacy: legacy.filter(l => l.student_id === s.id).map(l => ({ id: l.id, month: l.month, amountAgorot: l.amount_agorot, url: l.url })),
             invoices: bills.map(i => ({ id: i.id, month: i.month, chargeAgorot: i.total_agorot, paidAgorot: i.paid_agorot, version: i.version })),
             currentAgorot: current?.total_agorot ?? 0, currentVersion: current?.version ?? null,
             paidAgorot: bills.reduce((n, i) => n + i.paid_agorot, 0), priorAgorot,
             remainingAgorot: priorAgorot + (current ? current.total_agorot - current.paid_agorot : 0),
             pending: pending.filter(e => e.student_id === s.id).map(e => ({ id: e.id, transactionId: e.transaction_id, amountAgorot: e.amount_agorot, statusCode: e.status_code, state: e.state, supported: !!e.supported })),
             payments: payments.filter(p => p.student_id === s.id).map(p => ({ id: p.id, source: p.source, amountAgorot: p.amount_agorot, netAgorot: p.net_agorot, creditAgorot: p.net_agorot - p.allocated_agorot })),
-            reviewRequests: requests.filter(r => r.student_id === s.id && r.state === 'needs_review' && !r.holds_slot).map(r => ({ id: r.id, processIds: processIds(r) })),
-            request: request ? { id: request.id, requestId: request.request_id, state: request.state, reusable, amountAgorot: request.amount_agorot, link: reusable ? request.url : null, title: request.link_title, image: request.link_image, inputs: request.link_inputs, processIds: processIds(request) } : null,
+            reviewRequests: requests.filter(r => r.student_id === s.id && r.state === 'needs_review' && !r.holds_slot).map(r => ({ id: r.id, processIds: processIds(r), results: unresolved(r), reviewReason: r.review_reason })),
+            request: request ? { id: request.id, requestId: request.request_id, state: request.state, reusable, amountAgorot: request.amount_agorot, link: reusable ? request.url : null, title: request.link_title, image: request.link_image, inputs: request.link_inputs, processIds: processIds(request), results: unresolved(request), reviewReason: request.review_reason } : null,
           }
         }),
       }
@@ -297,19 +308,38 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
    *   calculation).
    * @returns {Promise<object>} getBilling() after the save.
    */
-  async function saveMonth(owner, { month, entries }) {
+  async function saveMonth(owner, { month, entries, batchId }) {
     monthKey(month)
     if (!Array.isArray(entries) || !entries.length || entries.length > 100) fail('Provide 1–100 invoice entries.', 400)
     const names = entries.map(e => normalizeAlias(e?.student))
+    if (names.some(name => !name)) fail('Invalid student name.', 400)
     if (new Set(names).size !== names.length) fail('Duplicate student entries.', 400)
+    if (batchId !== undefined) requireId(batchId)
+    const inputHash = batchId ? await digest([month, entries]) : null
     await transaction(db, async tx => {
+      if (batchId) {
+        const previous = await one(tx, 'SELECT input_hash FROM invoice_save_batches WHERE owner_id=? AND operation_id=?', [owner, batchId])
+        if (previous) {
+          if (previous.input_hash !== inputHash) fail('Invoice batch ID belongs to different entries.')
+          return
+        }
+      }
       const aliases = await aliasMap(tx, owner)
+      const choiceConflicts = await query(tx, 'SELECT kind,choice_key FROM invoice_choice_conflicts WHERE owner_id=? AND month=? AND resolved_at IS NULL', [owner, month])
+      const resolved = new Set(names.map(name => aliases.get(name)?.id).filter(Boolean))
+      const reviewedNames = new Set([...names, ...[...aliases].filter(([, row]) => resolved.has(row.id)).map(([alias]) => alias)])
+      if (choiceConflicts.some(({ kind, choice_key: key }) => kind === 'review'
+        ? [...reviewedNames].some(name => key.startsWith(name + ':'))
+        : reviewedNames.has(normalizeAlias(key)))) fail('Review the conflicting monthly choices before issuing these invoices.')
       const previousInvoices = await query(tx, 'SELECT * FROM invoice_balances WHERE owner_id=? AND month=?', [owner, month])
       const statements = []
       const seen = new Set()
       for (const entry of entries) {
         requireMoney(entry.chargeAgorot, true)
         const name = normalizeAlias(entry.student)
+        if (entry.studentId !== undefined && (aliases.get(name)?.id ?? null) !== entry.studentId) {
+          fail('The student linked to this calendar name changed. Refresh and review the invoice before saving.')
+        }
         const s = importedStudent(owner, name, aliases, statements)
         if (seen.has(s.id)) fail('Multiple calendar names refer to one student. Consolidate their charges before saving.')
         seen.add(s.id)
@@ -323,10 +353,12 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
         statements.push({ sql: 'INSERT INTO invoices(id,owner_id,student_id,month,charge_agorot,snapshot) VALUES(?,?,?,?,?,?)', args: [id(), owner, s.id, month, entry.chargeAgorot, snapshot] })
         statements.push({ sql: 'UPDATE students SET revision=revision+1 WHERE id=?', args: [s.id] })
       }
+      if (batchId) statements.push({ sql: 'INSERT INTO invoice_save_batches(owner_id,operation_id,input_hash) VALUES(?,?,?)', args: [owner, batchId, inputHash] })
       // One SQL batch avoids hundreds of remote round trips within a short libSQL transaction.
       if (statements.length) await tx.batch(statements)
     })
-    return getBilling(owner, month)
+    const billing = await getBilling(owner, month)
+    return batchId ? { ...billing, savedBatchId: batchId } : billing
   }
 
   /**
@@ -353,10 +385,15 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       if (mode !== 'live' || control?.mode !== 'normal') fail('Collection is disabled until billing setup/recovery is complete.', 503)
       const s = await student(tx, owner, input.studentId)
       const previous = await one(tx, 'SELECT * FROM payment_requests WHERE owner_id=? AND request_id=?', [owner, input.requestId])
+        ?? await one(tx, 'SELECT * FROM payment_requests WHERE owner_id=? AND student_id=? AND payload_hash=? AND (holds_slot=1 OR pre_dispatch_retry=1) ORDER BY rowid DESC LIMIT 1', [owner, s.id, payloadHash])
       if (previous) {
         if (previous.payload_hash !== payloadHash) fail('This request ID belongs to different payment details.')
-        if (previous.state === 'ready' && (previous.revision !== s.revision || s.hold)) fail('This link is stale. Review its status in Grow before replacing it.')
-        return { ...previous, dispatch: false }
+        if (previous.state === 'ready' && !reusableLink(previous, s, input.month)) fail('This link is stale. Review its status in Grow before replacing it.')
+        if (!previous.pre_dispatch_retry) return { ...previous, dispatch: false }
+        if (s.revision !== input.revision || s.hold) fail('Billing changed. Refresh before preparing a link.')
+        if (await one(tx, 'SELECT id FROM payment_requests WHERE student_id=? AND holds_slot=1', [s.id])) fail('Resolve the existing payment link before preparing another.')
+        await tx.execute({ sql: "UPDATE payment_requests SET pre_dispatch_retry=0,holds_slot=1,state='dispatching' WHERE id=?", args: [previous.id] })
+        return { ...previous, dispatch: true }
       }
       if (s.revision !== input.revision) fail('Billing changed. Refresh before preparing a link.')
       if (s.hold) fail(s.hold)
@@ -367,7 +404,7 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       requireMoney(amount)
       const request = { id: id(), owner_id: owner, student_id: s.id, request_id: input.requestId, revision: s.revision, amount_agorot: amount, month: input.month, state: 'dispatching', snapshot: JSON.stringify(bills.map(i => [i.id, i.version, i.outstanding])), environment, merchant, dispatch: true }
       await tx.execute({ sql: 'INSERT INTO payment_requests(id,owner_id,student_id,request_id,payload_hash,snapshot,revision,amount_agorot,month,state,environment,merchant,link_title,link_image,link_inputs) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', args: [request.id, owner, s.id, input.requestId, payloadHash, request.snapshot, s.revision, amount, input.month, request.state, environment, merchant, link.title ?? null, link.image ?? null, link.inputs ?? null] })
-      for (const bill of bills) await tx.execute({ sql: 'INSERT INTO request_items(request_id,owner_id,student_id,invoice_id,agorot,invoice_version) VALUES(?,?,?,?,?,?)', args: [request.id, owner, s.id, bill.id, bill.outstanding, bill.version] })
+      await tx.batch(bills.map(bill => ({ sql: 'INSERT INTO request_items(request_id,owner_id,student_id,invoice_id,agorot,invoice_version) VALUES(?,?,?,?,?,?)', args: [request.id, owner, s.id, bill.id, bill.outstanding, bill.version] })))
       return request
     })
   }
@@ -381,28 +418,58 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
    */
   async function completeRequest(requestId, { link, processId, processToken, amountAgorot }) {
     requireId(requestId)
+    requireMoney(amountAgorot)
     if (typeof link !== 'string' || !link.startsWith('https://') || typeof processId !== 'string' || !/^[\w-]{1,100}$/.test(processId) || typeof processToken !== 'string' || !processToken || processToken.length > 300) fail('Invalid payment result.', 400)
     try { new URL(link) } catch { fail('Invalid payment link URL.', 400) }
     return transaction(db, async tx => {
       const r = await one(tx, 'SELECT * FROM payment_requests WHERE id=? AND environment=? AND merchant=?', [requestId, environment, merchant])
       if (!r) fail('Payment request not found.', 404)
-      if (amountAgorot !== r.amount_agorot) fail('Payment result amount does not match.')
-      if (r.process_id && (r.process_id !== processId || r.url !== link || r.process_token !== processToken)) {
-        await tx.execute({ sql: "UPDATE payment_requests SET state='needs_review',conflict_result=? WHERE id=?", args: [JSON.stringify({ link, processId, processToken, amountAgorot }), r.id] })
-        await refreshHold(tx, r.student_id)
-        return { state: 'needs_review' }
+      const result = await tx.execute({
+        sql: `INSERT INTO payment_request_results(request_id,process_id,process_token,url,amount_agorot)
+          VALUES(?,?,?,?,?) ON CONFLICT(request_id,process_id,process_token,url,amount_agorot) DO NOTHING`,
+        args: [r.id, processId, processToken, link, amountAgorot],
+      })
+      const current = await student(tx, r.owner_id, r.student_id)
+      if (!result.rowsAffected) {
+        const sendable = reusableLink(r, current, r.month)
+        return { state: r.state === 'ready' && !sendable ? 'needs_review' : r.state, link: sendable ? r.url : null }
       }
-      // A late completion must never reopen a cancelled/completed request.
-      const unexpectedLateLink = !r.process_id && ['cancelled', 'completed'].includes(r.state)
-      const state = unexpectedLateLink ? 'needs_review' : ['cancelled', 'completed', 'needs_review'].includes(r.state) ? r.state : 'ready'
-      await tx.execute({ sql: 'UPDATE payment_requests SET url=?,process_id=?,process_token=?,state=? WHERE id=?', args: [link, processId, processToken, state, r.id] })
-      const unmatched = await query(tx, "SELECT * FROM payment_events WHERE environment=? AND merchant=? AND process_id=? AND request_id IS NULL AND forwarding_authenticated=1", [environment, merchant, processId])
-      for (const event of unmatched) {
-        await tx.execute({ sql: "UPDATE payment_events SET request_id=?,state='reported' WHERE id=?", args: [r.id, event.id] })
-        await tx.execute({ sql: "INSERT INTO integration_jobs(id,operation,event_id) VALUES(?,'verify',?) ON CONFLICT(operation,event_id) DO UPDATE SET state='pending',error=NULL", args: [id(), event.id] })
+
+      const matches = await requestsForProcess(tx, environment, merchant, processId)
+      let reason = null
+      if (matches.length > 1) {
+        reason = 'Grow process belongs to multiple requests. Reconcile it in Grow.'
+        await tx.execute({
+          sql: `UPDATE payment_events SET request_id=NULL,state='quarantined'
+            WHERE provider='grow' AND environment=? AND merchant=? AND process_id=? AND state='reported'`,
+          args: [environment, merchant, processId],
+        })
+        await tx.batch(matches.map(match => ({
+          sql: "UPDATE payment_requests SET state='needs_review',review_reason=? WHERE id=?", args: [reason, match.id],
+        })))
+        for (const match of matches) await refreshHold(tx, match.student_id)
+      } else {
+        const unmatched = await query(tx, `SELECT id FROM payment_events WHERE provider='grow' AND environment=? AND merchant=?
+          AND process_id=? AND request_id IS NULL AND forwarding_authenticated=1 AND state='quarantined'`, [environment, merchant, processId])
+        if (unmatched.length) {
+          await tx.batch(unmatched.flatMap(event => [
+            { sql: "UPDATE payment_events SET request_id=?,state='reported' WHERE id=?", args: [r.id, event.id] },
+            { sql: "INSERT INTO integration_jobs(id,operation,event_id) VALUES(?,'verify',?) ON CONFLICT(operation,event_id) DO UPDATE SET state='pending',error=NULL,generation=generation+1,lease_until=0", args: [id(), event.id] },
+          ]))
+          reason = 'Payment reported before the link was ready. Check its status in Grow.'
+        }
+        if (r.process_id || ['cancelled', 'completed', 'needs_review'].includes(r.state)) reason = 'Unexpected Grow link result. Review each process in Grow.'
+        else if (amountAgorot !== r.amount_agorot) reason = 'Grow returned a different amount. Review the link in Grow.'
+        else if (!r.holds_slot || current.revision !== r.revision || current.hold) reason = 'Grow created the link after billing changed. Check its closure or payment status in Grow.'
       }
+      const state = reason ? 'needs_review' : 'ready'
+      // Keep the first usable URL as the primary result. History also holds ambiguous process IDs.
+      if (!r.process_id && matches.length === 1) {
+        await tx.execute({ sql: 'UPDATE payment_requests SET url=?,process_id=?,process_token=? WHERE id=?', args: [link, processId, processToken, r.id] })
+      }
+      await tx.execute({ sql: 'UPDATE payment_requests SET state=?,review_reason=?,pre_dispatch_retry=0 WHERE id=?', args: [state, reason, r.id] })
       await refreshHold(tx, r.student_id)
-      return { state }
+      return { state, link: state === 'ready' ? link : null, reason }
     })
   }
   /**
@@ -410,6 +477,11 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
    * @param {string} requestId The ledger request.
    * @returns {Promise<void>}
    */
+  async function deferRequest(requestId) {
+    const result = await db.execute({ sql: "UPDATE payment_requests SET state='cancelled',holds_slot=0,pre_dispatch_retry=1 WHERE id=? AND state='dispatching'", args: [requestId] })
+    return result.rowsAffected === 1
+  }
+
   async function unknownRequest(requestId) {
     await db.execute({ sql: "UPDATE payment_requests SET state='unknown' WHERE id=? AND state='dispatching'", args: [requestId] })
   }
@@ -458,6 +530,8 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       const event = await one(tx, `SELECT e.*,r.owner_id,r.student_id,r.amount_agorot AS requested_amount FROM payment_events e JOIN payment_requests r ON r.id=e.request_id
         WHERE e.id=? AND r.owner_id=?`, [input.eventId, owner])
       if (!event) fail('Payment report not found.', 404)
+      if (event.state === 'dismissed') fail('This report has been dismissed. Refresh Billing before continuing.')
+      if (event.state === 'confirmed') return
       if (event.status_code !== '2' || !event.supported) fail('This event is not a supported single-payment ILS paid report. Reconcile it in Grow.')
       const identity = financialIdentity(event.transaction_id)
       let payment = await one(tx, "SELECT * FROM payments WHERE owner_id=? AND source='grow' AND identity=?", [owner, identity])
@@ -472,9 +546,13 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       }
       // Different transport events for one confirmed transaction share one principal.
       await tx.execute({ sql: `UPDATE integration_payloads SET purge_after=NULL WHERE id IN (
-        SELECT id FROM payment_events WHERE request_id=? AND transaction_id=? AND amount_agorot=? AND status_code='2' AND supported=1 AND state!='confirmed')`, args: [event.request_id, event.transaction_id, event.amount_agorot] })
-      await tx.execute({ sql: "UPDATE payment_events SET state='confirmed',payment_id=? WHERE request_id=? AND transaction_id=? AND amount_agorot=? AND status_code='2' AND supported=1", args: [payment.id, event.request_id, event.transaction_id, event.amount_agorot] })
-      await tx.execute({ sql: "UPDATE payment_requests SET state='completed',holds_slot=0,resolution=? WHERE id=? AND state!='needs_review'", args: [evidence, event.request_id] })
+        SELECT id FROM payment_events WHERE request_id=? AND transaction_id=? AND amount_agorot=? AND status_code='2' AND supported=1 AND state NOT IN ('confirmed','dismissed'))`, args: [event.request_id, event.transaction_id, event.amount_agorot] })
+      await tx.execute({ sql: "UPDATE payment_events SET state='confirmed',payment_id=? WHERE request_id=? AND transaction_id=? AND amount_agorot=? AND status_code='2' AND supported=1 AND state!='dismissed'", args: [payment.id, event.request_id, event.transaction_id, event.amount_agorot] })
+      const completed = await tx.execute({ sql: "UPDATE payment_requests SET state='completed',holds_slot=0,resolution=? WHERE id=? AND state NOT IN ('needs_review','cancelled','completed')", args: [evidence, event.request_id] })
+      if (completed.rowsAffected) await tx.execute({
+        sql: 'UPDATE payment_request_results SET evidence=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP WHERE request_id=? AND reviewed_at IS NULL',
+        args: [evidence, owner, event.request_id],
+      })
       const reports = await query(tx, 'SELECT id FROM payment_events WHERE payment_id=?', [payment.id])
       if (reports.length) await tx.batch(reports.map(report => ({ sql: "UPDATE integration_jobs SET state='done',error=NULL,lease_until=0,generation=generation+1 WHERE operation='verify' AND event_id=?", args: [report.id] })))
       const approval = await one(tx, "SELECT j.id FROM integration_jobs j JOIN payment_events e ON e.id=j.event_id WHERE j.operation='approve' AND e.payment_id=? LIMIT 1", [payment.id])
@@ -501,12 +579,27 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     await transaction(db, async tx => {
       const r = await one(tx, 'SELECT * FROM payment_requests WHERE owner_id=? AND id=?', [owner, input.requestId])
       if (!r) fail('Payment request not found.', 404)
-      if (r.state === 'cancelled') {
-        if (r.resolution !== evidence) fail('This request was already closed with different evidence.')
+      if (input.resultId !== undefined) {
+        const result = await one(tx, 'SELECT * FROM payment_request_results WHERE request_id=? AND id=?', [r.id, input.resultId])
+        if (!result) fail('Grow result not found.', 404)
+        if (result.reviewed_at) {
+          if (result.evidence !== evidence) fail('This result was already reviewed with different evidence.')
+          return
+        }
+      } else if (['completed', 'cancelled'].includes(r.state)) {
+        if (r.state === 'cancelled' && r.resolution !== evidence) fail('This request was already closed with different evidence.')
         return
       }
       await student(tx, owner, r.student_id, input.revision)
-      await tx.execute({ sql: "UPDATE payment_requests SET state='cancelled',holds_slot=0,resolution=? WHERE id=? AND state!='completed'", args: [evidence, r.id] })
+      const results = await query(tx, 'SELECT id FROM payment_request_results WHERE request_id=? AND reviewed_at IS NULL', [r.id])
+      if (input.resultId === undefined && results.length > 1) fail('Review each Grow process before releasing this request.')
+      const reviewId = input.resultId ?? results[0]?.id
+      if (reviewId !== undefined) {
+        await tx.execute({ sql: 'UPDATE payment_request_results SET evidence=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?', args: [evidence, owner, reviewId] })
+      }
+      if (results.length <= 1) {
+        await tx.execute({ sql: "UPDATE payment_requests SET state='cancelled',holds_slot=0,resolution=?,review_reason=NULL WHERE id=?", args: [evidence, r.id] })
+      }
       await updateRevision(tx, r.student_id)
       await refreshHold(tx, r.student_id)
     })
@@ -524,7 +617,9 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     monthKey(input.month)
     const evidence = requireEvidence(input.evidence)
     await transaction(db, async tx => {
-      const event = await one(tx, 'SELECT e.*,r.student_id FROM payment_events e JOIN payment_requests r ON r.id=e.request_id WHERE e.id=? AND r.owner_id=?', [input.eventId, owner])
+      const event = await one(tx, `SELECT e.*,r.student_id FROM payment_events e LEFT JOIN payment_requests r ON r.id=e.request_id
+        WHERE e.id=? AND (r.owner_id=? OR (e.request_id IS NULL AND e.provider='grow' AND e.environment=?
+          AND e.merchant=? AND e.forwarding_authenticated=1 AND e.state IN ('quarantined','dismissed')))`, [input.eventId, owner, environment, merchant])
       if (!event) fail('Payment report not found.', 404)
       if (event.state === 'confirmed') fail('This is a posted payment. Record a verified reversal instead.')
       if (event.state === 'dismissed') {
@@ -536,8 +631,10 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       await tx.execute({ sql: "UPDATE payment_events SET state='dismissed' WHERE id=?", args: [event.id] })
       await tx.execute({ sql: "UPDATE integration_jobs SET state='done',error=?,generation=generation+1,lease_until=0 WHERE event_id=? AND operation='verify'", args: [evidence, event.id] })
       await tx.execute({ sql: 'UPDATE integration_payloads SET purge_after=? WHERE id=?', args: [now() + 86_400_000, event.id] })
-      await updateRevision(tx, event.student_id)
-      await refreshHold(tx, event.student_id)
+      if (event.student_id) {
+        await updateRevision(tx, event.student_id)
+        await refreshHold(tx, event.student_id)
+      }
     })
     return getBilling(owner, input.month)
   }
@@ -719,7 +816,7 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       }
       if (statements.length) await tx.batch(statements)
     })
-    return { imported: entries.length }
+    return { imported: entries.length, entryIds: entries.map(entry => entry.id) }
   }
   /**
    * Clears a historical link's hold after the teacher checked it in Grow.
@@ -776,5 +873,5 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     })
     return getBilling(owner, input.month)
   }
-  return { getBilling, saveMonth, claimRequest, completeRequest, unknownRequest, recordManual, confirmEvent, resolveEvent, resolveApproval, closeRequest, reversePayment, adjustInvoice, addAlias, removeAlias, openingBalance, importLegacy, resolveLegacy, getRequest }
+  return { getBilling, saveMonth, claimRequest, completeRequest, deferRequest, unknownRequest, recordManual, confirmEvent, resolveEvent, resolveApproval, closeRequest, reversePayment, adjustInvoice, addAlias, removeAlias, openingBalance, importLegacy, resolveLegacy, getRequest }
 }

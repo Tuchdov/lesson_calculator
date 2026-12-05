@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useUserSettings, STALE_SAVE_MESSAGE, SYNC_TIMEOUT_MS } from '../../src/hooks/useUserSettings.js'
-import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices } from '../../src/lib/settingsClient.js'
+import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice } from '../../src/lib/settingsClient.js'
 import { DEFAULT_SETTINGS, saveUserSettings, loadUserSettings, sha256Hex } from '../../src/lib/userSettings.js'
 import { saveAmountOverride, saveChoice, loadPending, queuePendingSettings, clearPending } from '../../src/lib/payments.js'
 
@@ -16,6 +16,7 @@ vi.mock('../../src/lib/settingsClient.js', async importOriginal => ({
   saveRemoteSettings: vi.fn(),
   importLocal: vi.fn(),
   mergeRemoteChoices: vi.fn(),
+  setRemoteChoice: vi.fn(),
 }))
 
 const email = 'teacher@example.com'
@@ -38,7 +39,10 @@ beforeEach(async () => {
   vi.clearAllMocks()
   clearPending.mockImplementation((await vi.importActual('../../src/lib/payments.js')).clearPending)
   saveRemoteSettings.mockImplementation(async (_t, _o, settings, baseVersion) => ({ doc: settings, version: baseVersion + 1 }))
-  mergeRemoteChoices.mockImplementation(async (_t, _o, choices) => ({ skipped: 0, choices }))
+  mergeRemoteChoices.mockImplementation(async (_t, _o, choices, overwrite) => ({
+    skipped: 0, choices,
+    ...(overwrite ? { acknowledgements: choices.map(row => ({ operationId: row.operationId })) } : {}),
+  }))
   vi.useRealTimers()
 })
 
@@ -55,7 +59,7 @@ describe('useUserSettings synced with the server', () => {
     expect(first.result.current.localCopy).toEqual(browser)
     expect(saveRemoteSettings).not.toHaveBeenCalled()
     expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, expect.arrayContaining([{ month: '2026-11', kind: 'amount', key: 'Noa', value: 150 }]), false, expect.any(AbortSignal))
-    expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, [{ month: '2026-11', kind: 'amount', key: 'Dana', value: 200 }], true, expect.any(AbortSignal))
+    expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, [expect.objectContaining({ month: '2026-11', kind: 'amount', key: 'Dana', value: 200, baseRevision: null, operationId: expect.any(String) })], true, expect.any(AbortSignal))
     expect(await loadPending(email)).toEqual({ settings: null, choices: [] })
     first.unmount()
     loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 1 }, choices: [] })
@@ -245,7 +249,7 @@ describe('useUserSettings synced with the server', () => {
 
     loadRemote.mockResolvedValueOnce({ settings: { doc: savedDoc, version: 3 }, choices: [] })
     const { result } = await synced()
-    expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, [{ month: '2026-11', kind: 'amount', key: 'Dana', value: 280 }], true, expect.any(AbortSignal))
+    expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, [expect.objectContaining({ month: '2026-11', kind: 'amount', key: 'Dana', value: 280, baseRevision: null, operationId: expect.any(String) })], true, expect.any(AbortSignal))
     expect(saveRemoteSettings).toHaveBeenCalledWith(token, email, expect.objectContaining({ default_message: 'edited offline' }), 3, expect.any(AbortSignal))
     expect(result.current.settings.default_message).toBe('edited offline')
     expect(result.current.localCopy).toBeNull()
@@ -322,4 +326,42 @@ describe('useUserSettings synced with the server', () => {
     const { result } = await synced()
     expect(result.current.syncNotice).toMatch(/^2 old entries/)
   })
+})
+
+
+it('serializes monthly choice writes and displays confirmed edits even if secondary cache writes fail', async () => {
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 1 }, choices: [{ ...row, value: 100, revision: 1 }] })
+  let confirm
+  setRemoteChoice.mockImplementationOnce((_token, _owner, choice) => new Promise(resolve => {
+    confirm = () => resolve({ operationId: choice.operationId, saved: true, choices: [{ ...row, value: choice.value, revision: 2 }] })
+  }))
+  setRemoteChoice.mockImplementationOnce(async (_token, _owner, choice) => ({
+    operationId: choice.operationId, saved: true, choices: [{ ...row, value: choice.value, revision: 3 }],
+  }))
+  const { result } = await synced()
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('storage denied') })
+  let first
+  let second
+  await act(async () => {
+    first = result.current.saveInvoiceChoice({ ...row, value: 200 })
+    second = result.current.saveInvoiceChoice({ ...row, value: 300 })
+    await Promise.resolve()
+  })
+  expect(setRemoteChoice).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    confirm()
+    await Promise.all([first, second])
+  })
+  expect(setRemoteChoice.mock.calls.map(call => call[2].baseRevision)).toEqual([1, 2])
+  expect(result.current.choices[0]).toMatchObject({ value: 300, revision: 3 })
+  write.mockRestore()
+})
+
+it('hydrates settings from the server when browser reads are denied', async () => {
+  const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('storage denied') })
+  loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 1 }, choices: [] })
+  const { result } = await synced()
+  expect(result.current.settings).toEqual(savedDoc)
+  read.mockRestore()
 })

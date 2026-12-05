@@ -273,12 +273,14 @@ function readRecord(key, storage) {
  * @returns {Promise<object>} The record after the change.
  */
 function withRecord(key, storage, mutate) {
-  const queued = (writeQueues.get(key) ?? Promise.resolve()).then(() => {
+  const write = () => {
     const all = readRecord(key, storage)
     mutate(all)
     storage.setItem(key, JSON.stringify(all))
     return all
-  })
+  }
+  const queued = (writeQueues.get(key) ?? Promise.resolve()).then(() =>
+    globalThis.navigator?.locks ? globalThis.navigator.locks.request(key, write) : write())
   // Swallow so a failed write doesn't permanently wedge the queue for this
   // key; the caller still sees the rejection via the returned `queued`.
   writeQueues.set(key, queued.catch(() => {}))
@@ -309,6 +311,22 @@ export async function loadPaymentLinks(email, storage = globalThis.localStorage)
   })
 }
 
+export async function pruneImportedPaymentLinks(email, imported, storage = globalThis.localStorage) {
+  const key = LINKS_KEY_PREFIX + await sha256Hex(email)
+  return withRecord(key, storage, all => {
+    const now = new Date()
+    const cutoff = now.getFullYear() * 12 + now.getMonth() - 5
+    for (const [invoice, record] of Object.entries(imported)) {
+      const [year, month] = invoice.slice(0, 7).split('-').map(Number)
+      if (year * 12 + month - 1 < cutoff && all[invoice]?.link === record.link && all[invoice]?.amount === record.amount) delete all[invoice]
+    }
+  })
+}
+
+export function usableBillingLink(request, inputs) {
+  return request?.reusable && request.link && request.inputs && request.inputs === inputs ? request.link : null
+}
+
 /**
  * Migration reads without pruning or deleting the original browser records
  * (useBilling.js imports them into the ledger).
@@ -318,7 +336,11 @@ export async function loadPaymentLinks(email, storage = globalThis.localStorage)
  * @returns {Promise<object>} Links keyed by `{month}:{student}`.
  */
 export async function loadLegacyPaymentLinks(email, storage = globalThis.localStorage) {
-  return readRecord(LINKS_KEY_PREFIX + await sha256Hex(email), storage)
+  const raw = storage.getItem(LINKS_KEY_PREFIX + await sha256Hex(email))
+  if (raw === null) return {}
+  const value = JSON.parse(raw)
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Historical link storage is unreadable.')
+  return value
 }
 
 /**
@@ -602,7 +624,9 @@ export const CHOICE_STORES = {
 export function choicesToMaps(choices) {
   const maps = Object.fromEntries(Object.keys(CHOICE_STORES).map(kind => [kind, {}]))
   for (const { month, kind, key, value } of choices ?? []) {
-    if (maps[kind]) maps[kind][`${month}:${key}`] = value
+    if (!Object.hasOwn(maps, kind)) continue
+    if (value === null) delete maps[kind][`${month}:${key}`]
+    else maps[kind][`${month}:${key}`] = value
   }
   return maps
 }
@@ -667,9 +691,9 @@ export async function cacheChoices(email, maps, storage = globalThis.localStorag
  * @param {Storage} [storage] Defaults to localStorage.
  * @returns {Promise<object>} That kind's map after the change.
  */
-export async function saveChoice(email, { kind, month, key, value }, remote, storage = globalThis.localStorage) {
+export async function saveChoice(email, { kind, month, key, value, ...metadata }, remote, storage) {
   // An exclusion is stored as true; bringing the student back clears it.
-  const row = { month, kind, key, value: kind === 'excluded' ? (value ? true : null) : value ?? null }
+  const row = { ...metadata, month, kind, key, value: kind === 'excluded' ? (value ? true : null) : value ?? null }
   const save = {
     amount: () => saveAmountOverride(email, month, key, row.value, storage),
     lesson: () => saveLessonOverride(email, month, key, row.value, storage),
@@ -682,9 +706,8 @@ export async function saveChoice(email, { kind, month, key, value }, remote, sto
   else await queuePendingChoice(email, row, storage)
   try {
     return await save()
-  } catch (err) {
-    if (!remote) throw err
-    // The server committed the choice. Cache failures must not report that
+  } catch {
+    // The choice was acknowledged or durably queued. Cache failures must not report that
     // save as refused or leave the caller showing the previous value.
     let all = {}
     try { all = readRecord(CHOICE_STORES[kind] + await sha256Hex(email), storage) } catch { /* blocked cache */ }
@@ -709,7 +732,7 @@ const PENDING_KEY_PREFIX = 'vocalCalc:settingsPending:'
  * @param {object} row A {month, kind, key} row.
  * @returns {string} "kind|month|key".
  */
-function pendingChoiceKey({ kind, month, key }) {
+export function pendingChoiceKey({ kind, month, key }) {
   return `${kind}|${month}|${key}`
 }
 
@@ -720,8 +743,12 @@ function pendingChoiceKey({ kind, month, key }) {
  * @param {Storage} [storage] Defaults to localStorage.
  * @returns {Promise<void>}
  */
-export async function rememberSettingsVersion(email, version, storage = globalThis.localStorage) {
-  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => { all.version = version })
+export async function rememberSettingsVersion(email, version, storage = globalThis.localStorage, doc) {
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
+    if ((all.version ?? -1) > version) return
+    all.version = version
+    if (doc !== undefined) all.baseDoc = doc
+  })
 }
 
 /**
@@ -732,9 +759,11 @@ export async function rememberSettingsVersion(email, version, storage = globalTh
  * @param {Storage} [storage] Defaults to localStorage.
  * @returns {Promise<void>}
  */
-export async function queuePendingSettings(email, doc, storage = globalThis.localStorage) {
+export async function queuePendingSettings(email, doc, storage = globalThis.localStorage, base) {
   await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
-    all.settings = { doc, baseVersion: all.settings ? (all.settings.baseVersion ?? 0) : (all.version ?? 0) }
+    all.settings = { doc, baseVersion: base?.version ?? all.settings?.baseVersion ?? all.version ?? 0 }
+    const baseDoc = base?.doc ?? all.baseDoc
+    if (baseDoc !== undefined) all.settings.baseDoc = baseDoc
   })
 }
 
@@ -747,7 +776,7 @@ export async function queuePendingSettings(email, doc, storage = globalThis.loca
  */
 export async function queuePendingChoice(email, row, storage = globalThis.localStorage) {
   await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
-    all.choices = { ...all.choices, [pendingChoiceKey(row)]: row }
+    all.choices = { ...all.choices, [row.operationId ?? pendingChoiceKey(row)]: row }
   })
 }
 
@@ -763,6 +792,22 @@ export async function loadPending(email, storage = globalThis.localStorage) {
   return { settings: all.settings ?? null, choices: Object.values(all.choices ?? {}) }
 }
 
+export async function loadSettingsBase(email, storage = globalThis.localStorage) {
+  const all = readRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage)
+  return { version: all.version ?? 0, doc: all.baseDoc, choiceRevisions: all.choiceRevisions ?? {} }
+}
+
+export async function rememberChoiceRevisions(email, choices, storage = globalThis.localStorage) {
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
+    const revisions = { ...all.choiceRevisions }
+    for (const row of choices) {
+      const key = pendingChoiceKey(row)
+      if ((revisions[key] ?? 0) < row.revision) revisions[key] = row.revision
+    }
+    all.choiceRevisions = revisions
+  })
+}
+
 /**
  * Removes what was sent, leaving anything queued since (a changed entry stays).
  * @param {string} email The signed-in user's email, hashed into the key.
@@ -776,7 +821,7 @@ export async function clearPending(email, sent, storage = globalThis.localStorag
   await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
     if (sent.settings && same(all.settings, sent.settings)) delete all.settings
     for (const row of sent.choices) {
-      const k = pendingChoiceKey(row)
+      const k = row.operationId ?? pendingChoiceKey(row)
       if (all.choices && same(all.choices[k], row)) delete all.choices[k]
     }
   })

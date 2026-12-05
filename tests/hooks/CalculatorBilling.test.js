@@ -3,6 +3,7 @@ import { Blob as NodeBlob } from 'node:buffer'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { CalculatorPage } from '../../src/components/CalculatorPage.jsx'
+import { linkInputs } from '../../src/lib/payments.js'
 import { useBilling } from '../../src/hooks/useBilling.js'
 vi.mock('../../src/hooks/useBilling.js', () => ({ useBilling: vi.fn() }))
 const student = {
@@ -10,7 +11,7 @@ const student = {
   currentAgorot: 30000, currentVersion: 1, paidAgorot: 10000, priorAgorot: 20000, remainingAgorot: 50000,
   invoices: [{ id: 'invoice123', month: '2026-08', chargeAgorot: 30000, version: 1 }],
   pending: [], payments: [], legacy: [], hold: null,
-  request: { id: 'request123', requestId: 'client123', state: 'ready', reusable: true, link: 'https://pay.example/link' },
+  request: { id: 'request123', requestId: 'client123', state: 'ready', reusable: true, link: 'https://pay.example/link', inputs: linkInputs({ payerName: 'Alice Smith', lessonStudent: 'Alice Smith', phone: '0501234567' }) },
 }
 const config = { prices: { regular: { 60: 300, 45: 150, 30: 100 }, non_regular: { 60: 300, 45: 150, 30: 100 } } }
 // App owns the calculation and hands it to the page (see App.jsx).

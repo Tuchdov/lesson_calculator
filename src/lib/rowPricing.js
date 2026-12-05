@@ -1,3 +1,4 @@
+import { lessonTotalAgorot, unitAgorot } from './invoicePrices.js'
 import { resolvePriceTable, normalizeStudentName } from './calendarPayments.js'
 import { invoiceRecord, invoiceRecordNames } from './payments.js'
 
@@ -50,10 +51,7 @@ export function effectiveStudentType(row, tierOverrides, month) {
  * @returns {number} The amount.
  */
 export function computeLessonAmount(row, prices) {
-  const amount = row.lessons_60 * Number(prices['60'])
-    + row.lessons_45 * Number(prices['45'])
-    + row.lessons_30 * Number(prices['30'])
-  return Math.round(amount * 100) / 100
+  return lessonTotalAgorot({ '60': row.lessons_60, '45': row.lessons_45, '30': row.lessons_30 }, prices) / 100
 }
 
 // --- Review items (lessons with a non-standard duration) -------------------
@@ -80,7 +78,7 @@ export function reviewKey(month, student, itemId) {
  */
 export function baseLessonPrice(minutes, prices) {
   const tier = ['60', '45', '30'].find(d => minutes >= Number(d))
-  return tier ? Number(prices[tier]) : 0
+  return tier ? unitAgorot(prices[tier]) / 100 : 0
 }
 
 /**
@@ -90,7 +88,7 @@ export function baseLessonPrice(minutes, prices) {
  * @returns {number} The price.
  */
 export function proRataPrice(minutes, prices) {
-  return Math.round((Math.max(minutes ?? 0, 0) / 60) * Number(prices['60']) * 100) / 100
+  return Math.round(Math.max(minutes ?? 0, 0) * unitAgorot(prices['60']) / 60) / 100
 }
 
 /**
@@ -167,10 +165,10 @@ export function computeRowAmount(row, prices, resolutions, month) {
   for (const item of row.review_items ?? []) {
     const resolution = reviewResolution(item, resolutions, month, row)
     if (!resolution) unresolved++
-    else extra += reviewItemAmount(item, resolution, prices)
+    else extra += unitAgorot(reviewItemAmount(item, resolution, prices))
   }
-  const amount = Math.ceil(Math.round((computeLessonAmount(row, prices) + extra) * 100) / 100)
-  return { amount, extra: Math.round(extra * 100) / 100, unresolved }
+  const amount = Math.ceil((unitAgorot(computeLessonAmount(row, prices)) + extra) / 100)
+  return { amount, extra: extra / 100, unresolved }
 }
 
 /**

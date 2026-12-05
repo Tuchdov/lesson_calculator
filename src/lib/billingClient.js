@@ -19,27 +19,33 @@ export async function billingRequest(getAccessToken, path, body, { signal, owner
     headers: { Authorization: `Bearer ${token}`, 'X-Billing-Owner': owner, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
-  const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw Object.assign(new Error(data.error || `Billing request failed (${response.status}).`), { status: response.status, body: data })
+  let data
+  try { data = await response.json() } catch (cause) {
+    if (response.ok) throw Object.assign(new Error('The server response could not be verified. Refresh and retry.', { cause }), { retryable: true })
+    data = {}
+  }
+  if (!response.ok) throw Object.assign(new Error(data?.error || `Billing request failed (${response.status}).`), { status: response.status, body: data, retryable: data?.retryable === true })
   return data
 }
 
 /**
- * Persist before network dispatch. A new tab with another ID is still
- * protected by the server's active request constraint, which is the final
- * authority.
+ * Stable for a retried payment request, including when storage is denied.
+ * Legacy stored IDs remain usable for already reserved requests.
  * @param {string} owner The signed-in account.
  * @param {object} input The payment request, without its ID.
  * @param {Storage} [storage] Defaults to localStorage.
- * @returns {Promise<string>} The same ID for the same input every time.
+ * @returns {Promise<string>} The opaque request ID.
  */
-export async function durableRequestId(owner, input, storage = globalThis.localStorage) {
-  const key = `vocalCalc:billingRequest:${await sha256Hex(JSON.stringify([owner, input]))}`
-  const previous = storage.getItem(key)
-  if (previous) return previous
-  const requestId = crypto.randomUUID()
-  storage.setItem(key, requestId)
-  return requestId
+export async function durableRequestId(owner, input, storage) {
+  const address = await sha256Hex(JSON.stringify([owner, input]))
+  try {
+    const previous = (storage ?? globalThis.localStorage)?.getItem(`vocalCalc:billingRequest:${address}`)
+    if (previous) return previous
+  } catch {
+    // Storage denial still leaves a deterministic request identity.
+  }
+  const fields = Object.entries(input).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+  return sha256Hex(JSON.stringify([owner, fields]))
 }
 
 /**

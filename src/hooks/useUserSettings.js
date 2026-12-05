@@ -1,9 +1,15 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useLayoutEffect } from 'react'
 import { loadUserSettings, saveUserSettings, DEFAULT_SETTINGS, SETTINGS_KEY_PREFIX, sha256Hex } from '../lib/userSettings.js'
 import { datedStudentMerges, currentMonthKey } from '../lib/calendarPayments.js'
-import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, settingsDoc } from '../lib/settingsClient.js'
-import { loadLocalChoices, mapsToChoices, loadPending, clearPending, queuePendingSettings, rememberSettingsVersion } from '../lib/payments.js'
+import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice, settingsDoc } from '../lib/settingsClient.js'
+import { loadLocalChoices, mapsToChoices, loadPending, clearPending, queuePendingSettings, rememberSettingsVersion, pendingChoiceKey, queuePendingChoice, loadSettingsBase, rememberChoiceRevisions, cacheChoices, choicesToMaps } from '../lib/payments.js'
 
+import { chooseSettingsValue, equalSettingsValue, rebaseSettings } from '../lib/settingsEdits.js'
+import { normalizeLegacyPrices } from '../lib/invoicePrices.js'
+
+const BACKUP_BASE_PREFIX = 'vocalCalc:settingsBackupBase:'
+const PRICE_BACKUP_PREFIX = 'vocalCalc:legacyPrices:'
+const EMPTY_PENDING = { settings: null, choices: [] }
 const IMPORTED_KEY_PREFIX = 'vocalCalc:settingsImported:'
 const BACKUP_KEY_PREFIX = 'vocalCalc:settingsBackup:'
 export const STALE_SAVE_MESSAGE = "Settings were changed on another device, so this wasn't saved. Save again to keep your changes, or reload the page to see the other device's."
@@ -17,7 +23,7 @@ export const SYNC_TIMEOUT_MS = 10_000
  * @returns {boolean} Whether they match.
  */
 function sameSettings(a, b) {
-  return JSON.stringify(settingsDoc(a)) === JSON.stringify(settingsDoc(b))
+  return equalSettingsValue(settingsDoc(a), settingsDoc(b))
 }
 
 /**
@@ -90,6 +96,14 @@ export function useUserSettings(userEmail, getAccessToken) {
   const [choices, setChoices] = useState(null)
   const [localCopy, setLocalCopy] = useState(null)
   const [syncNotice, setSyncNotice] = useState(null)
+  const [choiceConflicts, setChoiceConflicts] = useState([])
+  const [priceReview, setPriceReview] = useState(null)
+  const [retry, setRetry] = useState(0)
+  const retrySync = useCallback(() => setRetry(n => n + 1), [])
+  const session = useRef(null)
+  const snapshots = useRef(null)
+  const knownBase = useRef(null)
+  const cachedReadSequence = useRef(0)
   // Bumped when the teacher picks this browser's copy, so open forms start
   // over from it (App keys the settings pages with it).
   const [revision, setRevision] = useState(0)
@@ -110,7 +124,43 @@ export function useUserSettings(userEmail, getAccessToken) {
     setChoices(null)
     setLocalCopy(null)
     setSyncNotice(null)
+    setChoiceConflicts([])
+    setPriceReview(null)
   }
+
+  useLayoutEffect(() => {
+    const active = { owner: userEmail, choices: new Map(), pending: new Map(), queues: new Map(), revisions: {}, ready: false, mutations: 0 }
+    session.current = active
+    snapshots.current = null
+    knownBase.current = null
+    version.current = null
+    latest.current = DEFAULT_SETTINGS
+    saveQueue.current = Promise.resolve()
+    return () => { session.current = null }
+  }, [userEmail, remote])
+
+  const publishChoices = useCallback((active, rows, conflicts) => {
+    if (session.current !== active) return
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        const key = pendingChoiceKey(row)
+        const current = active.choices.get(key)
+        if (!current || (row.revision ?? 0) >= (current.revision ?? 0)) active.choices.set(key, row)
+      }
+      active.ready = true
+      rememberChoiceRevisions(active.owner, rows).catch(() => {})
+    }
+    if (conflicts !== undefined) setChoiceConflicts(conflicts)
+    if (!active.ready) return
+    const visible = new Map(active.choices)
+    for (const choice of active.pending.values()) {
+      const key = pendingChoiceKey(choice)
+      visible.set(key, choice)
+    }
+    const values = [...visible.values()]
+    setChoices(values)
+    cacheChoices(active.owner, choicesToMaps(values)).catch(() => {})
+  }, [])
 
   /**
    * Shows a settings copy.
@@ -118,6 +168,7 @@ export function useUserSettings(userEmail, getAccessToken) {
    * @returns {void}
    */
   const show = useCallback((next) => {
+    cachedReadSequence.current++
     latest.current = next
     setSettings(next)
   }, [])
@@ -129,11 +180,15 @@ export function useUserSettings(userEmail, getAccessToken) {
    * @returns {object} The settings shown.
    */
   const adopt = useCallback((email, saved) => {
-    const next = { ...DEFAULT_SETTINGS, ...saved.doc }
+    if (snapshots.current && saved.version < snapshots.current.version) return latest.current
+    const normalized = normalizeLegacyPrices(saved.doc)
+    const next = { ...DEFAULT_SETTINGS, ...normalized.doc }
+    snapshots.current = saved
+    knownBase.current = { ...saved, doc: settingsDoc(next) }
     version.current = saved.version
     show(next)
     saveUserSettings(email, next).catch(() => {})
-    rememberSettingsVersion(email, saved.version).catch(() => {})
+    rememberSettingsVersion(email, saved.version, settingsDoc(next)).catch(() => {})
     return next
   }, [show])
 
@@ -148,20 +203,44 @@ export function useUserSettings(userEmail, getAccessToken) {
    */
   const sync = useCallback(async (email, cached, isCurrent, signal) => {
     const token = tokenRef.current
+    const active = session.current
+    const mutations = active.mutations
     const hash = await sha256Hex(email)
+    const remembered = local(PRICE_BACKUP_PREFIX + hash)
+    if (remembered && isCurrent()) {
+      try { setPriceReview(JSON.parse(remembered)) } catch { /* keep the original copy */ }
+    }
     let data = await loadRemote(token, email, signal)
     if (!isCurrent()) return
-    const pending = await loadPending(email)
+    const pending = await loadPending(email).catch(() => EMPTY_PENDING)
+    if (!isCurrent()) return
+    const snapshotChoices = async () => {
+      const maps = await loadLocalChoices(email).catch(() => ({}))
+      const queued = new Set([...pending.choices, ...active.pending.values()].map(pendingChoiceKey))
+      return mapsToChoices(maps).filter(row => !queued.has(pendingChoiceKey(row)))
+    }
     const hasLocal = !sameSettings(cached, DEFAULT_SETTINGS)
     let skipped = 0
     let conflict = readBackup(hash)
+    let conflictBase = null
+    try { conflictBase = JSON.parse(local(BACKUP_BASE_PREFIX + hash)) } catch { /* a legacy backup may have no base */ }
+    const backupPrices = original => {
+      const { changes } = normalizeLegacyPrices(original)
+      if (!changes.length || remembered) return
+      const record = { original, changes, reviewed: false }
+      if (!local(PRICE_BACKUP_PREFIX + hash, JSON.stringify(record))) throw new Error('Keep a browser backup before migrating rounded prices.')
+      setPriceReview(record)
+    }
+    if (data.settings) backupPrices(data.settings.doc)
     let importedHere = false
     if (!data.settings) {
       // An empty account: this browser's copy, offline edits included, fills it.
-      const localChoices = mapsToChoices(await loadLocalChoices(email))
+      const localChoices = await snapshotChoices()
       if (!isCurrent()) return
       if (hasLocal || pending.settings || localChoices.length) {
+        backupPrices(pending.settings?.doc ?? cached)
         data = await importLocal(token, email, pending.settings?.doc ?? cached, localChoices, signal)
+        if (!isCurrent()) return
         skipped += data.skipped ?? 0
         importedHere = data.imported === true
       }
@@ -173,11 +252,12 @@ export function useUserSettings(userEmail, getAccessToken) {
       if (!local(IMPORTED_KEY_PREFIX + hash)) {
         // First sync here: this browser's choices fill the account's gaps,
         // and differing settings are kept for the teacher to choose.
-        const localChoices = mapsToChoices(await loadLocalChoices(email))
+        const localChoices = await snapshotChoices()
         if (!isCurrent()) return
         if (localChoices.length) {
           const merged = await mergeRemoteChoices(token, email, localChoices, false, signal)
-          data = { ...data, choices: merged.choices }
+          if (!isCurrent()) return
+          data = { ...data, ...merged }
           skipped += merged.skipped ?? 0
         }
         if (hasLocal && !sameSettings(cached, data.settings.doc)) conflict = cached
@@ -186,39 +266,65 @@ export function useUserSettings(userEmail, getAccessToken) {
         // Saved offline: applies as-is when nothing changed since, otherwise
         // the teacher chooses. An earlier attempt may already have imported
         // this very copy, in which case it needs no save or conflict prompt.
-        if ((pending.settings.baseVersion ?? 0) === data.settings.version) {
+        let mergedDoc = pending.settings.doc
+        let unresolved = false
+        if ((pending.settings.baseVersion ?? 0) !== data.settings.version) {
+          if (pending.settings.baseDoc) {
+            mergedDoc = rebaseSettings(pending.settings.baseDoc, data.settings.doc, pending.settings.doc, () => {
+              unresolved = true
+              return false
+            })
+          } else unresolved = true
+        }
+        if (!unresolved) {
           if (!isCurrent()) return
           try {
-            data = { ...data, settings: await saveRemoteSettings(token, email, pending.settings.doc, data.settings.version, signal) }
+            data = { ...data, settings: await saveRemoteSettings(token, email, mergedDoc, data.settings.version, signal) }
+            if (!isCurrent()) return
           } catch (err) {
             if (err.status !== 409 || !err.body?.current) throw err
             data = { ...data, settings: err.body.current }
-            conflict = pending.settings.doc
+            unresolved = true
           }
-        } else {
+        }
+        if (unresolved) {
           conflict = pending.settings.doc
+          conflictBase = pending.settings.baseDoc ?? null
         }
       }
     }
-    // Replay queued choices even after an import, including offline clears
-    // which aren't represented in the browser's maps.
     if (!isCurrent()) return
-    if (pending.choices.length) {
-      const merged = await mergeRemoteChoices(token, email, pending.choices, true, signal)
-      data = { ...data, choices: merged.choices }
-      skipped += merged.skipped ?? 0
+    const acknowledged = []
+    for (let offset = 0; offset < pending.choices.length; offset += 40) {
+      const batch = pending.choices.slice(offset, offset + 40)
+      const operations = await Promise.all(batch.map(async row => row.operationId ? row : {
+        ...row, operationId: await sha256Hex(JSON.stringify([email, 'legacy choice', row])), baseRevision: null,
+      }))
+      if (!isCurrent()) return
+      const merged = await mergeRemoteChoices(token, email, operations, true, signal)
+      if (!isCurrent()) return
+      if (!Array.isArray(merged.acknowledgements) || merged.acknowledgements.length !== operations.length
+        || operations.some((operation, index) => merged.acknowledgements[index]?.operationId !== operation.operationId)) {
+        throw new Error('Queued monthly choices could not be verified. Retry sync.')
+      }
+      data = { ...data, ...merged }
+      acknowledged.push(...batch)
     }
     if (!isCurrent()) return
     if (conflict && data.settings && !sameSettings(conflict, data.settings.doc)) {
       // This is the only copy left after adoption/outbox cleanup. A failed
       // backup write must leave both the cached settings and outbox intact.
-      if (!local(BACKUP_KEY_PREFIX + hash, JSON.stringify(conflict))) throw new Error('Could not keep this browser\'s settings for review.')
+      if (!local(BACKUP_BASE_PREFIX + hash, conflictBase ? JSON.stringify(conflictBase) : null) || !local(BACKUP_KEY_PREFIX + hash, JSON.stringify(conflict))) throw new Error('Could not keep this browser\'s settings for review.')
     } else {
       conflict = null
       local(BACKUP_KEY_PREFIX + hash, null)
     }
     local(IMPORTED_KEY_PREFIX + hash, '1')
-    await clearPending(email, pending)
+    if (pending.settings || acknowledged.length) {
+      await clearPending(email, { settings: pending.settings, choices: acknowledged }).catch(() => {})
+    }
+    else await clearPending(email, EMPTY_PENDING).catch(() => {})
+    for (const row of acknowledged) active.pending.delete(row.operationId ?? pendingChoiceKey(row))
     if (!isCurrent()) return
     setLocalCopy(conflict ? { ...DEFAULT_SETTINGS, ...conflict } : null)
     setSyncNotice(skipped ? `${skipped} old ${skipped === 1 ? 'entry' : 'entries'} from this browser couldn't be saved to your account and ${skipped === 1 ? 'was' : 'were'} left out.` : null)
@@ -237,56 +343,73 @@ export function useUserSettings(userEmail, getAccessToken) {
       }
     } else {
       version.current = 0
-      await rememberSettingsVersion(email, 0)
+      await rememberSettingsVersion(email, 0).catch(() => {})
     }
-    if (isCurrent()) setChoices(data.choices ?? [])
-  }, [adopt])
+    if (isCurrent()) publishChoices(active, data.choices ?? [], mutations === active.mutations ? data.conflicts ?? [] : undefined)
+  }, [adopt, publishChoices])
 
   useEffect(() => {
     const generationRef = userGeneration
     const generation = ++generationRef.current
-    version.current = null
     if (!userEmail) return
+    const active = session.current
     const controller = new AbortController()
     let timedOut = false
-    const isCurrent = () => generationRef.current === generation && !timedOut
-    loadUserSettings(userEmail).then(async s => {
+    const isCurrent = () => session.current === active && generationRef.current === generation && !timedOut
+    async function initialize() {
+      let cacheError = false
+      const [cached, base, pending] = await Promise.all([
+        loadUserSettings(userEmail).catch(() => { cacheError = true; return DEFAULT_SETTINGS }),
+        loadSettingsBase(userEmail).catch(() => null),
+        loadPending(userEmail).catch(() => EMPTY_PENDING),
+      ])
       if (!isCurrent()) return
-      show(s)
-      // Synced, the app waits for the saved copy: the Settings and Custom
-      // Prices forms copy settings when they open, and a form opened on this
-      // browser's older copy would save it back over newer changes. A sync
-      // that hangs gives up, and the app works from this browser.
+      if (base) {
+        active.revisions = base.choiceRevisions
+        if (!knownBase.current) knownBase.current = { version: base.version, doc: base.doc ?? settingsDoc(cached) }
+      }
+      if (!snapshots.current) show(pending.settings?.doc ?? cached)
+      for (const row of pending.choices) if (!active.pending.has(row.operationId ?? pendingChoiceKey(row))) {
+        active.pending.set(row.operationId ?? pendingChoiceKey(row), row)
+      }
       if (remote) {
         let timer
         const timeout = new Promise((_, reject) => {
           timer = setTimeout(() => reject(Object.assign(new Error('Settings took too long to load.'), { timeout: true })), SYNC_TIMEOUT_MS)
         })
         try {
-          await Promise.race([sync(userEmail, s, isCurrent, controller.signal), timeout])
+          await Promise.race([sync(userEmail, cached, isCurrent, controller.signal), timeout])
         } catch (err) {
           if (err.timeout) {
             timedOut = true
             controller.abort()
           }
-          if (generationRef.current === generation) {
-            // Offline or not configured: keep working from this browser;
-            // changes wait in the outbox for the next sync.
-            console.error('Settings are not synced:', err)
+          if (session.current === active && generationRef.current === generation) {
             version.current = null
-            if (isRefusal(err)) setSyncNotice(`Settings aren't syncing to your account: ${err.message} Changes are kept in this browser.`)
+            setSyncNotice(cacheError ? 'Account settings and browser storage are unavailable. Defaults are shown.'
+              : isRefusal(err) ? `Settings aren't syncing to your account: ${err.message} Changes are kept in this browser.`
+                : `Settings sync is unavailable. ${err.message} Changes can be kept in this browser.`)
           }
         } finally {
           clearTimeout(timer)
         }
-      }
-      if (generationRef.current === generation) setIsReady(true)
-    })
+      } else if (cacheError) setSyncNotice('Browser settings are unavailable. Defaults are shown.')
+      if (session.current === active && generationRef.current === generation) setIsReady(true)
+    }
+    // Serialize settings loads and saves. Choice operations use their own revisions.
+    const run = retry ? saveQueue.current.then(initialize) : initialize()
+    saveQueue.current = run.catch(() => {})
     return () => {
       generationRef.current++
       controller.abort()
     }
-  }, [userEmail, remote, sync, show])
+  }, [userEmail, remote, sync, show, retry])
+
+  useEffect(() => {
+    if (!userEmail || !remote) return
+    window.addEventListener('online', retrySync)
+    return () => window.removeEventListener('online', retrySync)
+  }, [remote, retrySync, userEmail])
 
   // Another tab saved settings: reload, so a later save here doesn't write
   // this tab's outdated copy back over it (e.g. erasing a just-saved
@@ -298,65 +421,160 @@ export function useUserSettings(userEmail, getAccessToken) {
     const onStorage = (e) => {
       if (!e.key?.startsWith(SETTINGS_KEY_PREFIX) || version.current !== null) return
       const generation = userGeneration.current
+      const read = ++cachedReadSequence.current
       loadUserSettings(userEmail).then(s => {
-        if (userGeneration.current === generation) show(s)
-      })
+        if (userGeneration.current === generation && cachedReadSequence.current === read && version.current === null) {
+          if (!remote) {
+            show(s)
+            return
+          }
+          void loadPending(userEmail).then(pending => {
+            if (userGeneration.current === generation && cachedReadSequence.current === read && !pending.settings) show(s)
+          }).catch(() => {})
+        }
+      }).catch(() => {})
     }
     window.addEventListener('storage', onStorage)
     return () => window.removeEventListener('storage', onStorage)
-  }, [userEmail, show])
+  }, [userEmail, show, remote])
 
-  const saveSettings = useCallback((next) => {
+  const saveSettings = useCallback((next, { base, choose } = {}) => {
     if (!userEmail) return Promise.resolve()
-    const generation = userGeneration.current
-    const current = () => userGeneration.current === generation
-    // Persist BEFORE updating in-memory state. If the save throws (a refused
-    // stale save, quota exceeded), state must stay at the last-persisted
-    // value so a caller's dirty/unsaved-changes check stays truthful —
-    // setting state first would make a failed save look saved.
+    const active = session.current
+    const current = () => active && session.current === active && active.owner === userEmail
     const run = saveQueue.current.then(async () => {
-      if (!current()) return
-      const doc = typeof next === 'function' ? next(latest.current) : next
-      if (version.current === null) {
+      if (!current()) throw new Error('Sign in again before saving settings.')
+      const draft = typeof next === 'function' ? next(latest.current) : next
+      let doc = base && choose ? rebaseSettings(base, latest.current, draft, choose) : draft
+      const previousPrices = normalizeLegacyPrices(latest.current).changes
+      if (normalizeLegacyPrices(doc).changes.some(change => !previousPrices.some(previous => equalSettingsValue(previous, change)))) {
+        throw new Error('Enter prices with at most two decimal places.')
+      }
+      if (!remote) {
         await saveUserSettings(userEmail, doc)
-        if (remote) await queuePendingSettings(userEmail, settingsDoc(doc))
         if (current()) show(doc)
-        return
+        return { doc }
       }
-      let saved
-      try {
-        saved = await saveRemoteSettings(tokenRef.current, userEmail, doc, version.current)
-      } catch (err) {
-        if (err.status === 409 && err.body?.current && current()) {
-          // The newer copy goes under the open form, so saving again keeps the
-          // other device's changes to everything this form doesn't edit.
-          adopt(userEmail, err.body.current)
-          throw new Error(STALE_SAVE_MESSAGE, { cause: err })
+      if (version.current !== null) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const saved = await saveRemoteSettings(tokenRef.current, userEmail, doc, version.current)
+            if (current()) adopt(userEmail, saved)
+            return saved
+          } catch (err) {
+            if (!current()) throw err
+            if (err.status === 409 && err.body && Object.hasOwn(err.body, 'current')) {
+              adopt(userEmail, err.body.current ?? { doc: DEFAULT_SETTINGS, version: 0 })
+              if (!base || !choose || attempt > 0) throw new Error(STALE_SAVE_MESSAGE, { cause: err })
+              doc = rebaseSettings(base, latest.current, draft, choose)
+              continue
+            }
+            if (isRefusal(err)) throw err
+            version.current = null
+            break
+          }
         }
-        throw err
       }
-      if (current()) adopt(userEmail, saved)
+      await queuePendingSettings(userEmail, settingsDoc(doc), undefined, knownBase.current)
+      if (!current()) return { doc, queued: true }
+      show(doc)
+      setSyncNotice('Settings are saved on this browser and waiting to sync.')
+      await saveUserSettings(userEmail, doc).catch(() => {})
+      return { doc, queued: true }
     })
     saveQueue.current = run.catch(() => {})
     return run
   }, [userEmail, adopt, show, remote])
 
-  /**
-   * Forgets the kept browser copy once the teacher has chosen.
-   * @returns {Promise<void>}
-   */
-  const resolveLocalCopy = useCallback(async () => {
-    if (userEmail) local(BACKUP_KEY_PREFIX + await sha256Hex(userEmail), null)
+  const saveInvoiceChoice = useCallback((input, resolution) => {
+    const active = session.current
+    if (!active || active.owner !== userEmail) return Promise.reject(new Error('Sign in again to edit monthly choices.'))
+    const key = pendingChoiceKey(input)
+    const run = (active.queues.get(key) ?? Promise.resolve()).then(async () => {
+      if (session.current !== active) throw new Error('The account changed. Open the choice again.')
+      const predecessor = [...active.pending.values()].findLast(row => pendingChoiceKey(row) === key)
+      const choice = {
+        ...input, value: input.kind === 'excluded' ? (input.value ? true : null) : input.value ?? null,
+        operationId: crypto.randomUUID(),
+        baseRevision: active.choices.get(key)?.revision ?? active.revisions[key] ?? (active.ready ? 0 : null),
+        ...(predecessor?.operationId ? { previousOperationId: predecessor.operationId } : {}),
+        ...resolution,
+      }
+      if ((active.ready && !predecessor) || resolution) {
+        try {
+          const data = await setRemoteChoice(tokenRef.current, userEmail, choice)
+          if (data.operationId !== choice.operationId || typeof data.saved !== 'boolean' || !Array.isArray(data.choices)) throw new Error('The choice response could not be verified.')
+          if (session.current !== active) return choice
+          active.mutations++
+          publishChoices(active, data.choices, data.conflicts)
+          if (data.settings && data.settings.version > (snapshots.current?.version ?? 0)) {
+            if (version.current !== null) adopt(userEmail, data.settings)
+            else retrySync()
+          }
+          if (!data.saved) throw Object.assign(new Error('This choice changed elsewhere. Compare the values before issuing the invoice.'), { status: 409 })
+          return active.choices.get(key) ?? choice
+        } catch (err) {
+          if (isRefusal(err) || resolution || session.current !== active) throw err
+        }
+      }
+      await queuePendingChoice(userEmail, choice)
+      if (session.current === active) {
+        active.pending.set(choice.operationId, choice)
+        setSyncNotice('Monthly choices are saved on this browser and waiting to sync.')
+        publishChoices(active)
+      }
+      return choice
+    })
+    active.queues.set(key, run.catch(() => {}))
+    return run
+  }, [userEmail, publishChoices, adopt, retrySync])
+
+  const resolveChoice = useCallback((conflict, keepSaved) => saveInvoiceChoice(conflict, {
+    conflictId: conflict.id, keepSaved, baseRevision: conflict.baseRevision,
+  }).catch(error => {
+    if (error.status === 409) retrySync()
+    throw error
+  }), [saveInvoiceChoice, retrySync])
+
+  const keepSavedCopy = useCallback(async () => {
+    const active = session.current
+    if (!userEmail || active?.owner !== userEmail) return
+    const hash = await sha256Hex(userEmail)
+    if (session.current !== active) return
+    const retained = readBackup(hash)
+    if (retained && !sameSettings(retained, localCopy)) {
+      setLocalCopy({ ...DEFAULT_SETTINGS, ...retained })
+      throw new Error('This browser’s backup changed. Review the updated copy.')
+    }
+    if (!local(BACKUP_KEY_PREFIX + hash, null)) throw new Error('The browser copy could not be cleared.')
+    local(BACKUP_BASE_PREFIX + hash, null)
     setLocalCopy(null)
-  }, [userEmail])
+    setRevision(r => r + 1)
+  }, [userEmail, localCopy])
 
   const applyLocalCopy = useCallback(async () => {
-    if (!localCopy) return
-    await saveSettings(localCopy)
-    await resolveLocalCopy()
-    setRevision(r => r + 1)
-  }, [localCopy, saveSettings, resolveLocalCopy])
-  const keepSavedCopy = resolveLocalCopy
+    const active = session.current
+    if (!localCopy || active?.owner !== userEmail) return
+    const hash = await sha256Hex(userEmail)
+    if (session.current !== active) return
+    let base
+    try { base = JSON.parse(local(BACKUP_BASE_PREFIX + hash)) } catch { /* old backup */ }
+    const saved = await saveSettings(localCopy, base ? { base, choose: chooseSettingsValue } : undefined)
+    if (session.current !== active) return
+    if (saved?.queued) throw new Error('This copy is queued. Keep the backup until the account confirms the save.')
+    await keepSavedCopy()
+  }, [localCopy, saveSettings, keepSavedCopy, userEmail])
 
-  return { settings, saveSettings, isReady, choices, localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice }
+  const acknowledgePrices = useCallback(async () => {
+    const active = session.current
+    if (!priceReview || active?.owner !== userEmail) return
+    const hash = await sha256Hex(userEmail)
+    if (session.current !== active) return
+    const reviewed = { ...priceReview, reviewed: true }
+    if (!local(PRICE_BACKUP_PREFIX + hash, JSON.stringify(reviewed))) throw new Error('The price review could not be saved on this browser.')
+    setPriceReview(reviewed)
+  }, [userEmail, priceReview])
+
+  return { settings, saveSettings, isReady, choices, saveInvoiceChoice, choiceConflicts, resolveChoice,
+    localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice, retrySync, priceReview, acknowledgePrices }
 }

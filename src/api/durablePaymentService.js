@@ -4,6 +4,12 @@ import { hasFullName, linkInputs } from '../lib/payments.js'
 import { wrapPaymentLink } from '../lib/payRedirect.js'
 
 const MAX_PREVIEW_IMAGE = 500
+const DISPATCH_RESERVE_MS = 17_000
+const CLAIM_RESERVE_MS = 23_000
+
+function deferred() {
+  return { state: 'deferred', retryable: true, error: 'Payment preparation paused before contacting Grow. Retry with the same details.' }
+}
 
 /**
  * The link to send: our signed /api/pay page when configured (payRedirect.js),
@@ -47,7 +53,11 @@ export async function presentBilling(billing, options) {
  * @param {object} options webhookUrl, apiKey, linkSecret, baseUrl, fetchImpl.
  * @returns {Promise<object>} id, state, link (when ready) and amountAgorot.
  */
-export async function prepareDurableLink(repository, owner, input, { webhookUrl, apiKey, linkSecret, baseUrl, fetchImpl = fetch }) {
+export async function prepareDurableLink(repository, owner, input, { webhookUrl, apiKey, linkSecret, baseUrl, fetchImpl = fetch, now = Date.now, deadline = now() + 60_000 }) {
+  if (!input?.studentId || !input.requestId || !Number.isSafeInteger(input.revision)) {
+    throw new ServiceError(400, 'Reload this page before preparing a payment link. Billing now requires a saved invoice and its revision.')
+  }
+  if (now() + CLAIM_RESERVE_MS >= deadline) return deferred()
   if (typeof input?.studentName !== 'string' || input.studentName.length > 160 || !hasFullName(input.studentName)) throw new ServiceError(400, 'Enter a full customer name.')
   if (input.previewImage != null && (typeof input.previewImage !== 'string' || input.previewImage.length > MAX_PREVIEW_IMAGE)) throw new ServiceError(400, 'Invalid preview image.')
   const { payload, title, image } = linkRequest(input, { maxName: 160 })
@@ -57,22 +67,28 @@ export async function prepareDurableLink(repository, owner, input, { webhookUrl,
   const request = await repository.claimRequest(owner, input, details)
   const present = async (link, saved = request) => link && presentLink(link, { title: saved.link_title ?? title, image: saved.link_image ?? image }, { linkSecret, baseUrl })
   if (!request.dispatch) return { id: request.id, state: request.state, link: request.state === 'ready' ? await present(request.url) : null, amountAgorot: request.amount_agorot }
-  let result
+  if (now() + DISPATCH_RESERVE_MS >= deadline) {
+    if (await repository.deferRequest(request.id)) return deferred()
+    throw new ServiceError(409, 'Refresh Billing and review this payment request.')
+  }
+  let saved
   try {
-    result = await callMakeWebhook({ webhookUrl, apiKey, fetchImpl, payload: {
+    const result = await callMakeWebhook({ webhookUrl, apiKey, fetchImpl, payload: {
       version: 1, request_id: request.id, amount_agorot: request.amount_agorot,
       billing_reference: request.id,
       ...payload,
       amount: request.amount_agorot / 100,
     } })
-    const saved = await repository.completeRequest(request.id, { ...result, amountAgorot: request.amount_agorot })
-    if (saved.state !== 'ready') throw new ServiceError(409, 'Conflicting payment result. Review this request in Grow.')
+    saved = await repository.completeRequest(request.id, { ...result, amountAgorot: request.amount_agorot })
   } catch {
     // Even an invalid result may follow a successful provider creation.
     await repository.unknownRequest(request.id)
     throw new ServiceError(409, 'Payment result is uncertain. Refresh Billing or resolve this request in Grow; do not create another link.')
   }
-  return { id: request.id, state: 'ready', link: await present(result.link, details), amountAgorot: request.amount_agorot }
+  return {
+    id: request.id, state: saved.state, link: saved.link ? await present(saved.link, details) : null,
+    amountAgorot: request.amount_agorot, ...(saved.state !== 'ready' ? { error: saved.reason ?? 'Review this payment request before sending a link.' } : {}),
+  }
 }
 
 /**
@@ -88,7 +104,7 @@ export async function prepareDurableBatch(repository, owner, items, options) {
   if (!Array.isArray(items) || !items.length || items.length > 40) throw new ServiceError(400, 'Provide 1–40 payment requests.')
   const results = []
   const now = options.now ?? Date.now
-  const deadline = now() + 35_000 // Leave time for the last 12s call, auth and DB work.
+  const deadline = options.deadline ?? now() + 60_000
   let index = 0
   /**
    * Takes the next item until none are left or the deadline passes.
@@ -97,12 +113,8 @@ export async function prepareDurableBatch(repository, owner, items, options) {
   async function worker() {
     while (index < items.length) {
       const i = index++
-      if (now() >= deadline) {
-        results[i] = { state: 'deferred', retryable: true, error: 'Batch paused before the server deadline. Refresh and prepare the remaining students.' }
-        continue
-      }
-      try { results[i] = await prepareDurableLink(repository, owner, items[i], options) } catch (error) {
-        results[i] = { error: error instanceof ServiceError ? error.message : 'Request needs review.', state: 'error' }
+      try { results[i] = await prepareDurableLink(repository, owner, items[i], { ...options, now, deadline }) } catch (error) {
+        results[i] = { error: error instanceof ServiceError ? error.message : 'Request needs review.', state: 'error', retryable: !!error.retryable }
       }
     }
   }

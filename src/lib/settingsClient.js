@@ -3,6 +3,22 @@ import { DEFAULT_SETTINGS } from './userSettings.js'
 
 const PATH = '/api/settings'
 
+function requireSaved(saved) {
+  if (!saved?.doc || typeof saved.doc !== 'object' || Array.isArray(saved.doc)
+    || !Number.isSafeInteger(saved.version) || saved.version < 1) {
+    throw Object.assign(new Error('The settings response could not be verified.'), { retryable: true })
+  }
+  return saved
+}
+
+function requireSnapshot(snapshot) {
+  if (!snapshot || !Object.hasOwn(snapshot, 'settings') || !Array.isArray(snapshot.choices) || !Array.isArray(snapshot.conflicts)) {
+    throw Object.assign(new Error('The settings snapshot could not be verified.'), { retryable: true })
+  }
+  if (snapshot.settings !== null) requireSaved(snapshot.settings)
+  return snapshot
+}
+
 /**
  * Only the settings the server stores (userSettings.js DEFAULT_SETTINGS), so
  * a leftover key from an older version of the app can't block a save.
@@ -10,7 +26,7 @@ const PATH = '/api/settings'
  * @returns {object} The document to send.
  */
 export function settingsDoc(settings) {
-  return Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map(key => [key, settings?.[key] ?? DEFAULT_SETTINGS[key]]))
+  return Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map(key => [key, settings?.[key] === undefined ? DEFAULT_SETTINGS[key] : settings[key]]))
 }
 
 /**
@@ -21,7 +37,7 @@ export function settingsDoc(settings) {
  * @returns {Promise<object>} settings ({doc, version} or null) and choices.
  */
 export function loadRemote(getAccessToken, owner, signal) {
-  return billingRequest(getAccessToken, PATH, undefined, { owner, signal })
+  return billingRequest(getAccessToken, PATH, undefined, { owner, signal }).then(requireSnapshot)
 }
 
 /**
@@ -35,7 +51,7 @@ export function loadRemote(getAccessToken, owner, signal) {
  * @returns {Promise<{doc: object, version: number}>} The saved copy.
  */
 export function saveRemoteSettings(getAccessToken, owner, settings, baseVersion, signal) {
-  return billingRequest(getAccessToken, PATH, { action: 'saveSettings', doc: settingsDoc(settings), baseVersion }, { owner, signal })
+  return billingRequest(getAccessToken, PATH, { action: 'saveSettings', doc: settingsDoc(settings), baseVersion }, { owner, signal }).then(requireSaved)
 }
 
 /**
@@ -46,7 +62,7 @@ export function saveRemoteSettings(getAccessToken, owner, settings, baseVersion,
  * @returns {Promise<object>} Acknowledgement.
  */
 export function setRemoteChoice(getAccessToken, owner, choice) {
-  return billingRequest(getAccessToken, PATH, { action: 'setChoice', ...choice }, { owner })
+  return billingRequest(getAccessToken, PATH, { action: 'setChoice', ...choice }, { owner }).then(requireSnapshot)
 }
 
 /**
@@ -59,7 +75,7 @@ export function setRemoteChoice(getAccessToken, owner, choice) {
  * @returns {Promise<object>} imported, skipped, settings and choices as saved.
  */
 export function importLocal(getAccessToken, owner, settings, choices, signal) {
-  return billingRequest(getAccessToken, PATH, { action: 'importLocal', settings: settingsDoc(settings), choices }, { owner, signal })
+  return billingRequest(getAccessToken, PATH, { action: 'importLocal', settings: settingsDoc(settings), choices }, { owner, signal }).then(requireSnapshot)
 }
 
 /**
@@ -73,5 +89,5 @@ export function importLocal(getAccessToken, owner, settings, choices, signal) {
  * @returns {Promise<object>} skipped, settings and every saved choice.
  */
 export function mergeRemoteChoices(getAccessToken, owner, choices, overwrite, signal) {
-  return billingRequest(getAccessToken, PATH, { action: 'mergeChoices', choices, overwrite }, { owner, signal })
+  return billingRequest(getAccessToken, PATH, { action: 'mergeChoices', choices, overwrite }, { owner, signal }).then(requireSnapshot)
 }
