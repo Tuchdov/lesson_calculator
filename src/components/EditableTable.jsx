@@ -161,7 +161,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   const inputs = linkInputs({ payerName: effectiveName, phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription, numberOfLessons: lessonCount })
   const linkUsable = isEntryUsable(linkEntry, roundedAmount, inputs)
   // Mint progress lives in App (prepareStatus), so it survives page switches.
-  const busy = batchState === 'loading'
+  const busy = batchState === 'loading' || alternativeLinkSaving
   const errorMessage = batchState?.error || null
   // Saved spellings that contradict each other are probably two students.
   const nameConflict = row.name_conflicts?.length > 0
@@ -426,21 +426,22 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   }
 
   const handleSaveAlternativeLink = async () => {
-    if (editLocked) return
+    if (editLocked || busy || needsReview || nameConflict || needsDetails) return
     const value = alternativeLinkDraft.trim()
     if (!/^https:\/\/pay\.grow\.link\/[A-Za-z0-9~_-]{1,200}$/.test(value)) {
       setAlternativeLinkError('יש להזין קישור תקין מ־https://pay.grow.link/')
       return
     }
     setAlternativeLinkSaving(true)
+    onRowStatusChange?.(row.student, 'loading')
     try {
       const link = await requestPaymentLink(getAccessToken, { studentName: effectiveName, lessonStudent, phone, amount: roundedAmount, month, numberOfLessons: lessonCount, paymentProfile: details.payment_profile, invoiceDescription, previewImage, alternativeLink: value })
       await onPaymentLinkChange?.(month, row.student, link, roundedAmount, inputs)
-      onRowStatusChange?.(row.student, null)
       setExpandedRow(null)
     } catch (err) {
       setAlternativeLinkError(err.message ?? 'Failed to save the link. Try again.')
     } finally {
+      onRowStatusChange?.(row.student, null)
       setAlternativeLinkSaving(false)
     }
   }
@@ -703,7 +704,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
             <div className={styles.expandInner}>
               <label className={styles.expandLabel} htmlFor={`alternative-link-${row.student}`}>קישור Grow חלופי:</label>
               <input id={`alternative-link-${row.student}`} type="url" className={styles.phoneInput} style={{ width: 320 }} placeholder="https://..." value={alternativeLinkDraft} onChange={e => { setAlternativeLinkDraft(e.target.value); setAlternativeLinkError('') }} dir="ltr" />
-              <button className={styles.btnSavePhone} onClick={handleSaveAlternativeLink} disabled={editLocked || alternativeLinkSaving}>{alternativeLinkSaving ? '…' : 'שמור'}</button>
+              <button className={styles.btnSavePhone} onClick={handleSaveAlternativeLink} disabled={editLocked || busy}>{alternativeLinkSaving ? '…' : 'שמור'}</button>
               <button className={styles.btnCancelPhone} onClick={() => setExpandedRow(null)}>ביטול</button>
               {alternativeLinkError && <span className={styles.phoneErrorMsg} role="alert">{alternativeLinkError}</span>}
             </div>
