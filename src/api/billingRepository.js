@@ -639,6 +639,29 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
   }
 
   /**
+   * Unlinks a calendar name from a student, e.g. after a merge is undone, so
+   * that name bills on its own again. Records already saved stay with the
+   * student; a student always keeps at least one name.
+   * @param {string} owner The teacher.
+   * @param {object} input studentId, alias and month.
+   * @returns {Promise<object>} getBilling() afterwards.
+   */
+  async function removeAlias(owner, input) {
+    monthKey(input.month)
+    const alias = normalizeAlias(input.alias)
+    if (!alias) fail('Invalid student alias.', 400)
+    await transaction(db, async tx => {
+      await student(tx, owner, input.studentId)
+      const linked = await one(tx, 'SELECT student_id FROM student_aliases WHERE owner_id=? AND alias=?', [owner, alias])
+      if (!linked || linked.student_id !== input.studentId) fail('This name is not linked to this student.', 400)
+      const { count } = await one(tx, 'SELECT COUNT(*) AS count FROM student_aliases WHERE owner_id=? AND student_id=?', [owner, input.studentId])
+      if (count <= 1) fail('A student needs at least one calendar name.', 400)
+      await tx.execute({ sql: 'DELETE FROM student_aliases WHERE owner_id=? AND alias=?', args: [owner, alias] })
+    })
+    return getBilling(owner, monthKey(input.month))
+  }
+
+  /**
    * Records debt from before the first saved month, once per student.
    * @param {string} owner The teacher.
    * @param {object} input studentId, revision, actionId, month, amountAgorot and
@@ -753,5 +776,5 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     })
     return getBilling(owner, input.month)
   }
-  return { getBilling, saveMonth, claimRequest, completeRequest, unknownRequest, recordManual, confirmEvent, resolveEvent, resolveApproval, closeRequest, reversePayment, adjustInvoice, addAlias, openingBalance, importLegacy, resolveLegacy, getRequest }
+  return { getBilling, saveMonth, claimRequest, completeRequest, unknownRequest, recordManual, confirmEvent, resolveEvent, resolveApproval, closeRequest, reversePayment, adjustInvoice, addAlias, removeAlias, openingBalance, importLegacy, resolveLegacy, getRequest }
 }

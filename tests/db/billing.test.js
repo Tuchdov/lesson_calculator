@@ -198,6 +198,16 @@ test('owner isolation, aliases and recovery gates apply even to known identifier
   assert.equal((await repo.getBilling('other@example.com', '2026-08')).students.length, 0)
 })
 
+test('a linked name can be unlinked, but a student keeps at least one name', async t => {
+  const { repo } = await setup(t)
+  const s = await save(repo)
+  await repo.addAlias(owner, { studentId: s.id, alias: 'Alice Renamed', month: '2026-08' })
+  const after = (await repo.removeAlias(owner, { studentId: s.id, alias: 'Alice Renamed', month: '2026-08' })).students[0]
+  assert.deepEqual(after.aliases, s.aliases)
+  await assert.rejects(repo.removeAlias(owner, { studentId: s.id, alias: 'Alice Renamed', month: '2026-08' }), /not linked/)
+  await assert.rejects(repo.removeAlias(owner, { studentId: s.id, alias: s.aliases[0], month: '2026-08' }), /at least one/)
+})
+
 test('reducing a paid invoice creates held credit; changed adjustment retries are rejected', async t => {
   const { repo } = await setup(t)
   let s = await save(repo)

@@ -21,6 +21,7 @@ export default endpoint(['GET', 'POST'], async req => {
     reversePayment: repository.reversePayment,
     adjustInvoice: repository.adjustInvoice,
     addAlias: repository.addAlias,
+    removeAlias: repository.removeAlias,
     openingBalance: repository.openingBalance,
     importLegacy: repository.importLegacy,
     resolveLegacy: repository.resolveLegacy,

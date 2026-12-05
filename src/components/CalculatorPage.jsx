@@ -135,6 +135,46 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
   const stale = !!rows && (namesStale || settingsStale)
 
   const findStudent = name => billing.data?.students.find(s => s.aliases.includes(normalizeAlias(name)))
+  // A merge also tells billing the merged name belongs to the student it now
+  // bills as, so its saved invoices and payments follow. Money already saved
+  // under the merged name is never moved silently: the teacher decides.
+  const [mergeNotice, setMergeNotice] = useState(null)
+  const handleMergeStudents = async (from, into) => {
+    await onMergeStudents?.(from, into)
+    setMergeNotice(null)
+    const target = findStudent(into)
+    const source = findStudent(from)
+    if (!billing.data || !target || source?.id === target.id) return
+    if (source) {
+      setMergeNotice({ text: `${from} has its own saved billing (₪${formatMoney(source.remainingAgorot)} still owed). It stays separate: record it on ${into} under Manage payments → Record reviewed opening balance if it should move.` })
+      return
+    }
+    try {
+      await billing.action('addAlias', { studentId: target.id, alias: from })
+    } catch (err) {
+      setActionError(`Merged, but billing couldn't link ${from} to ${into}: ${err.message}`)
+    }
+  }
+
+  // Billing links a name for every month, so undoing a merge offers to unlink
+  // it too; the teacher decides, since the link may predate the merge.
+  const handleUnmergeStudent = async (name) => {
+    await onUnmergeStudent?.(name)
+    setMergeNotice(null)
+    const linked = findStudent(name)
+    const alias = normalizeAlias(name)
+    if (!linked || linked.aliases.length < 2 || normalizeAlias(linked.name) === alias) return
+    setMergeNotice({ text: `${name} is still linked to ${linked.name}'s billing, so its charges and payments go to ${linked.name}.`, unlink: { studentId: linked.id, alias: name } })
+  }
+
+  const handleUnlinkAlias = async ({ studentId, alias }) => {
+    try {
+      await billing.action('removeAlias', { studentId, alias })
+      setMergeNotice(null)
+    } catch (err) {
+      setActionError(`Couldn't unlink ${alias} from billing: ${err.message}`)
+    }
+  }
   const rowAmount = row => row.billing_only ? (row.billingStudent?.currentAgorot ?? 0) / 100 : pricedByStudent.get(row.student)?.amount ?? 0
 
   // Students with a saved balance but no lessons this month still show, so
@@ -309,6 +349,10 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
       </div>
 
       {(error || actionError || billing.error) && <div className={styles.error} role="alert">{error || actionError || billing.error}</div>}
+      {mergeNotice && <p className={styles.staleNote} role="status">
+        {mergeNotice.text}
+        {mergeNotice.unlink && <> <button type="button" onClick={() => handleUnlinkAlias(mergeNotice.unlink)}>Unlink from billing</button></>}
+      </p>}
       {aliasesConflict && <p role="alert">Multiple calendar names map to the same student. Consolidate their lesson charges before collecting or exporting.</p>}
       {!billing.data && <p>Payment status is unavailable until Billing is configured and loaded. Link creation is disabled.</p>}
       {!!rows?.length && !exportSavedBalances && <p>CSV exports the calculated lesson estimate. Saved balances and payment status are included once the month is saved and billing is available.</p>}
@@ -385,8 +429,8 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
           reviewResolutions={reviewResolutions}
           onReviewResolutionChange={onReviewResolutionChange}
           onRemoveRow={handleRemoveRow}
-          onMergeStudents={onMergeStudents}
-          onUnmergeStudent={onUnmergeStudent}
+          onMergeStudents={handleMergeStudents}
+          onUnmergeStudent={handleUnmergeStudent}
         />
       )}
 
