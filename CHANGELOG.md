@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- Payments is the new home page: the outstanding total, then who is overdue, to check, or waiting for the chosen month, with no Calculate needed. Each row offers one next step: Remind over WhatsApp (with the payment link when ready, or the text to copy), Mark paid in cash or by bank transfer (part payments allowed), Review, or Add phone.
+- Billing notices (unmatched Grow reports, Make acknowledgements, old payment links) sit in one Needs attention panel on Payments, with a count on the nav item.
 - Save invoices and review paid, unpaid, and carried balances in a durable billing ledger.
 - Keep settings (prices, contacts, messages, invoice text, merges) and per-month choices in the database, so they follow the teacher to any browser or device; this browser's setup moves over on first sign-in (migration 004).
 - Export my settings: download everything saved for the account as a JSON backup.
@@ -12,6 +14,8 @@
 - Review historical links and recover payment requests after interrupted creation.
 
 ### Changed
+- The calculator is now Bill this month, with a three-step header (Count lessons, Review & save, Send links) and one main button per step. Refresh payments moved to the Payments page; the Earlier balance and Payment status columns left the table, and Remaining is now Still owed.
+- Plainer billing words: Mark paid, Correct a payment, Link another calendar name, Check, Not billed yet.
 - Prepare payment links in batches with one Google identity check and prevent overlapping active requests for a student.
 - Export saved balances and payment status, or download a lesson-only estimate when billing is unavailable or unsaved.
 - Keep live collection disabled until the billing database and payment integration are configured and reviewed.

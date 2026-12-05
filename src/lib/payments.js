@@ -156,6 +156,10 @@ export function amountChanged(storedAmount, currentAmount) {
   return Math.round(storedAmount * 100) !== Math.round(currentAmount * 100)
 }
 
+// The evidence a payment marked paid on the Payments page is recorded with:
+// the teacher saw the money herself, and the ledger needs at least 5 characters.
+export const MARK_PAID_EVIDENCE = 'Marked paid on Payments page'
+
 // --- Make payment profile ------------------------------------------------------
 
 // What the Make scenario's Router treats as the default route; the server

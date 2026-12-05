@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { formatMoney, toAgorot, normalizeAlias } from '../lib/billing.js'
+import { COPY } from '../lib/copy.js'
 import styles from './BillingActions.module.css'
 
 /**
@@ -8,10 +9,11 @@ import styles from './BillingActions.module.css'
  * unlinked), and resolve
  * reports, holds and links after checking them in Grow.
  * @param {object} props student (billing view), billing (useBilling plus
- *   prepare) and previewCharge (agorot the table shows now).
+ *   prepare), previewCharge (agorot the table shows now) and defaultOpen
+ *   (start expanded).
  * @returns {import('react').ReactNode} The collapsible actions.
  */
-export function BillingActions({ student, billing, previewCharge }) {
+export function BillingActions({ student, billing, previewCharge, defaultOpen = false }) {
   const [form, setForm] = useState(null)
   const [amount, setAmount] = useState('')
   const [evidence, setEvidence] = useState('')
@@ -45,7 +47,7 @@ export function BillingActions({ student, billing, previewCharge }) {
   }
   const currentInvoice = student.invoices.find(i => i.month === billing.data.month)
   return (
-    <details className={styles.actions}>
+    <details className={styles.actions} open={defaultOpen || undefined}>
       <summary>Manage payments</summary>
       {student.hold && <p role="status">{student.hold}</p>}
       {student.legacy.map(link => <p key={link.id}>Historical link ({link.month}): ₪{formatMoney(link.amountAgorot)}.
@@ -65,17 +67,17 @@ export function BillingActions({ student, billing, previewCharge }) {
       {student.reviewRequests?.map(request => <p key={request.id}>Unexpected link result: {request.processIds.join(', ')}.
         <button type="button" disabled={!!form} onClick={() => open('closeRequest', { requestId: request.id, providerClosed: true, dispatchSettled: true })}>Record unexpected link closure checked in Grow</button>
       </p>)}
-      <button type="button" disabled={!!form} onClick={() => open('recordManual')}>Record cash / bank payment</button>
+      <button type="button" disabled={!!form} onClick={() => open('recordManual')}>{COPY.billing.markPaid}</button>
       {!student.invoices.some(i => i.month === '0001-01') && <button type="button" disabled={!!form} onClick={() => open('openingBalance', {}, 0)}>Record reviewed opening balance</button>}
       {currentInvoice && <button type="button" disabled={!!form} onClick={() => open('adjustInvoice', { invoiceId: currentInvoice.id }, previewCharge)}>Adjust saved charge</button>}
       {student.invoices.filter(i => i.month === '0001-01').map(invoice => <button key={invoice.id} type="button" disabled={!!form} onClick={() => open('adjustInvoice', { invoiceId: invoice.id }, invoice.chargeAgorot)}>Adjust opening balance</button>)}
-      <button type="button" disabled={!!form} onClick={() => open('addAlias')}>Add renamed calendar name</button>
+      <button type="button" disabled={!!form} onClick={() => open('addAlias')}>{COPY.billing.linkName}</button>
       {student.aliases?.length > 1 && student.aliases.filter(name => name !== normalizeAlias(student.name)).map(name => <p key={name}>Linked calendar name: {name}
         <button type="button" disabled={!!form} onClick={() => open('removeAlias', { alias: name })}>Unlink</button>
       </p>)}
       {student.payments.filter(p => p.netAgorot > 0).map(payment => <p key={payment.id}>
         {payment.source} payment: ₪{formatMoney(payment.netAgorot)}{payment.creditAgorot > 0 && ` (₪${formatMoney(payment.creditAgorot)} unapplied)`}
-        <button type="button" disabled={!!form} onClick={() => open('reversePayment', { paymentId: payment.id }, payment.netAgorot)}>Record verified refund / correction</button>
+        <button type="button" disabled={!!form} onClick={() => open('reversePayment', { paymentId: payment.id }, payment.netAgorot)}>{COPY.billing.correct}</button>
       </p>)}
       {form && <form onSubmit={submit}>
         <p>{({ removeAlias: `Unlink “${form.alias}”: events under that name will bill on their own again. Records already saved stay with ${student.name}.`, confirmEvent: 'Check the transaction ID, amount, and final paid status in Grow, then record your evidence.', resolveEvent: 'Use only after checking Grow. This dismisses the report without changing balances. Record any real payment or refund separately first.', closeRequest: 'Confirm the Make execution is finished with no further creation retries, the link is closed in Grow, and no payment is in progress. Record evidence of all three checks.', resolveLegacy: 'Check this historical link is paid or closed in Grow. This clears its collection hold; it does not create debt or record a payment.', reversePayment: 'This records a refund already made or a correction. It does not send money.', openingBalance: 'Enter only debt you have checked from before your first saved month. Existing links do not establish unpaid debt.' })[form.action]}</p>

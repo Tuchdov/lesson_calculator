@@ -2,7 +2,9 @@ import { useState } from 'react'
 import { validateIsraeliPhone, buildPaymentMessage, buildWhatsAppUrl } from '../lib/whatsapp.js'
 import { hasFullName, invoiceRecord, invoiceRecordNames, isValidAmount } from '../lib/payments.js'
 import { BillingActions } from './BillingActions.jsx'
-import { billingStatus, formatMoney } from '../lib/billing.js'
+import { formatMoney, paymentStatus } from '../lib/billing.js'
+import { COPY } from '../lib/copy.js'
+import { StatusChip } from './StatusChip.jsx'
 import { TYPE_LABEL } from '../lib/priceConstants.js'
 import { resolveRowPrices, effectiveStudentType, computeRowAmount, detailsFor, billedLessonCount, reviewResolution, storedReviewResolution, storedReviewNames, reviewItemAmount, baseLessonPrice, proRataPrice, defaultReviewMode, payerName } from '../lib/rowPricing.js'
 import styles from './EditableTable.module.css'
@@ -34,9 +36,7 @@ export function EditableTable({ rows, config, customPrices, onCustomPriceChange,
             <th className={styles.center}>45 min</th>
             <th className={styles.center}>30 min</th>
             <th className={styles.center}>Current charge (₪)</th>
-            <th className={styles.center}>Earlier balance (₪)</th>
-            <th className={styles.center}>Remaining (₪)</th>
-            <th>Payment status</th>
+            <th className={styles.center}>{COPY.billing.stillOwed} (₪)</th>
             <th className={styles.center}>WhatsApp</th>
           </tr>
         </thead>
@@ -95,7 +95,7 @@ export function EditableTable({ rows, config, customPrices, onCustomPriceChange,
 function GroupHeader({ type }) {
   return (
     <tr className={`${styles.groupRow} ${type === 'regular' ? styles.groupRegular : styles.groupNonRegular}`}>
-      <td colSpan={10}>
+      <td colSpan={8}>
         <span className={`${styles.chip} ${TYPE_CHIP[type]}`}>{TYPE_LABEL[type]}</span>
       </td>
     </tr>
@@ -494,7 +494,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
                 ⇄
               </button>
             )}
-            {row.student}
+            <bdi dir="auto">{row.student}</bdi>
+            {student && paymentStatus(student, month).status === 'check' && <StatusChip status="check" />}
             {custom && <span className={styles.customBadge}>custom</span>}
             {mergedNames.length > 0 && (
               <span className={styles.customBadge} title={`Calendar events named ${mergedNames.join(', ')} are billed as ${row.student}`}>
@@ -647,10 +648,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
             </span>
           )}
         </td>
-        <td className={styles.center}>{student ? `₪${formatMoney(student.priorAgorot)}` : '—'}</td>
-        <td className={styles.center}>{student ? `₪${formatMoney(student.remainingAgorot)}` : '—'}</td>
-        <td>
-          <span>{student ? saved ? billingStatus(student) : 'Current charge not saved' : billing?.error ? 'Status unavailable' : 'Save month first'}</span>
+        <td className={styles.center}>
+          <span className={styles.owed}>{student ? `₪${formatMoney(student.remainingAgorot)}` : billing?.error ? 'Status unavailable' : COPY.billing.notBilled}</span>
           {student && !saved && <p>Charge differs from saved invoice. Save or adjust it first.</p>}
           {student && <BillingActions student={student} billing={billing} previewCharge={Math.round(roundedAmount * 100)} />}
         </td>
@@ -688,7 +687,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
       </tr>
       {isExpanded && (
         <tr className={styles.expandRow}>
-          <td colSpan={10} className={styles.expandCell}>
+          <td colSpan={8} className={styles.expandCell}>
             <div className={styles.expandInner}>
               <span className={styles.expandLabel}>{phone ? `שם המשלם עבור ${row.student}:` : `📱 ${row.student}:`}</span>
               {!phone && (
@@ -730,7 +729,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
       )}
       {mergeOpen && (
         <tr className={styles.expandRow}>
-          <td colSpan={10} className={styles.expandCell}>
+          <td colSpan={8} className={styles.expandCell}>
             <div className={styles.reviewList}>
               {mergedNames.map(name => (
                 <div key={name} className={styles.expandInner}>
@@ -769,7 +768,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
       )}
       {reviewOpen && (
         <tr className={styles.expandRow}>
-          <td colSpan={10} className={styles.expandCell}>
+          <td colSpan={8} className={styles.expandCell}>
             <div className={styles.reviewList}>
               {row.review_items.map(item => (
                 <ReviewItem

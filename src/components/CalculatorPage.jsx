@@ -2,12 +2,13 @@ import { useMemo, useState } from 'react'
 import { useBilling } from '../hooks/useBilling.js'
 import { EditableTable } from './EditableTable.jsx'
 import { resolveRowPrices, effectiveStudentType, computeRowAmount, detailsFor, billedLessonCount, payerName, lessonStudentName, applyLessonOverride, splitExcluded } from '../lib/rowPricing.js'
-import { safeBillingCsvBytes, safeTotalsCsvBytes } from '../lib/csvExport.js'
+import { safeBillingCsvBytes, safeTotalsCsvBytes, downloadBlob } from '../lib/csvExport.js'
 import { invoiceRecord, invoiceRecordNames, invoiceKey, isValidAmount, hasFullName, linkInputs, invoiceTemplateFor } from '../lib/payments.js'
 import { billingStatus, formatMoney, normalizeAlias } from '../lib/billing.js'
 import { billingRequest, paymentInput } from '../lib/billingClient.js'
 import { rowNeedsRecalc, DEFAULT_LESSON_KEYWORDS, DEFAULT_CANCELLED_KEYWORDS, DEFAULT_PAID_CANCELLATION_PHRASES, DEFAULT_MAKEUP_PHRASES } from '../lib/calendarPayments.js'
 import { requestPaymentLinks } from '../lib/paymentLinkClient.js'
+import { COPY } from '../lib/copy.js'
 import styles from './CalculatorPage.module.css'
 
 // The server takes at most 40 links per request (durablePaymentService.js).
@@ -59,8 +60,8 @@ function csvStatus(row, unresolved, adjusted, discounted) {
 }
 
 /**
- * The calculator screen: month picker, Calculate, Save month, prepare-all, CSV
- * export and the editable invoice table with each student's saved balance.
+ * Bill this month: a three-step header (count lessons, review and save, send
+ * links), month picker, Calculate, Save month, prepare-all, CSV export and the editable invoice table with each student's saved balance.
  * Lesson-count overrides are applied to the calendar's rows before anything is
  * priced; the billing ledger (useBilling) holds the issued invoices, payments
  * and payment links.
@@ -135,6 +136,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
   const stale = !!rows && (namesStale || settingsStale)
 
   const findStudent = name => billing.data?.students.find(s => s.aliases.includes(normalizeAlias(name)))
+
   // A merge also tells billing the merged name belongs to the student it now
   // bills as, so its saved invoices and payments follow. Money already saved
   // under the merged name is never moved silently: the teacher decides.
@@ -303,21 +305,27 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
           }
         }))
       : safeTotalsCsvBytes(priced.map(({ row, studentType, amount }) => ({ ...row, student_type: studentType, amount_due: amount, status: status(row) })))
-    const blob = new Blob([bytes], { type: 'text/csv;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${exportSavedBalances ? 'lessons' : 'lesson-estimate'}-${shownMonth}.csv`
-    a.click()
-    URL.revokeObjectURL(url)
+    downloadBlob(new Blob([bytes], { type: 'text/csv;charset=utf-8' }), `${exportSavedBalances ? 'lessons' : 'lesson-estimate'}-${shownMonth}.csv`)
   }
 
   const currentChargesSaved = !!rows?.length && tableRows.every(saved)
+  // Where the month stands: 1 count lessons, 2 review and save, 3 send links.
+  // Each step has one filled button; the rest are text buttons.
+  const step = !rows?.length ? 1 : !currentChargesSaved ? 2 : 3
+  const buttonClass = n => n === step ? styles.btnPrimary : styles.btnText
   const outstanding = (billing.data?.students ?? []).reduce((n, student) => n + student.remainingAgorot, 0)
 
   return (
     <div className={styles.page}>
-      <h2 className={styles.heading}>Lesson Calculator</h2>
+      <h2 className={styles.heading}>{COPY.bill.heading}</h2>
+
+      <ol className={styles.steps} aria-label="Steps">
+        {COPY.bill.steps.map((label, i) => (
+          <li key={label} className={`${styles.step} ${step === i + 1 ? styles.stepCurrent : step > i + 1 ? styles.stepDone : ''}`} aria-current={step === i + 1 ? 'step' : undefined}>
+            <span className={styles.stepNumber} aria-hidden="true">{step > i + 1 ? '✓' : i + 1}</span>{label}
+          </li>
+        ))}
+      </ol>
 
       <div className={styles.controls}>
         <input
@@ -327,23 +335,25 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
           value={month}
           onChange={e => onMonthChange(e.target.value)}
         />
-        <button className={styles.btnPrimary} onClick={handleRun} disabled={loading || preparing || saving}>
+        <button className={buttonClass(1)} onClick={handleRun} disabled={loading || preparing || saving}>
           {loading ? 'Loading…' : 'Calculate'}
         </button>
         {rows?.length > 0 && (
-          <button className={styles.btnSecondary} onClick={handleSaveMonth} disabled={saving || preparing || !!saveBlocked || billing.loading || !billing.data} title={saveBlocked ?? undefined}>
+          <button className={buttonClass(2)} onClick={handleSaveMonth} disabled={saving || preparing || !!saveBlocked || billing.loading || !billing.data} title={saveBlocked ?? undefined}>
             {saving ? 'Saving…' : currentChargesSaved ? 'Month saved' : 'Save month'}
           </button>
         )}
-        <button className={styles.btnSecondary} onClick={billing.refresh} disabled={billing.loading}>Refresh payments</button>
         {tableRows.length > 0 && (
-          <button className={styles.btnSecondary} onClick={handleDownload} title={exportSavedBalances ? 'Export saved balances and payment status' : 'Export calculated lessons only; payment status and earlier balances are excluded'}>
-            Download CSV
+          <button className={buttonClass(3)} onClick={handlePrepareAll} disabled={preparing || saving || stale || !tableRows.some(canCollect)} title={stale ? 'Press Calculate again first' : undefined}>
+            {preparing ? 'Preparing links…' : 'Prepare all links'}
           </button>
         )}
+        {rows?.length > 0 && step === 2 && summary && (
+          <span className={styles.saveSummary}>{tableRows.length} students · ₪{liveTotal}</span>
+        )}
         {tableRows.length > 0 && (
-          <button className={styles.btnSecondary} onClick={handlePrepareAll} disabled={preparing || saving || stale || !tableRows.some(canCollect)} title={stale ? 'Press Calculate again first' : undefined}>
-            {preparing ? 'Preparing links…' : 'Prepare all links'}
+          <button className={`${styles.btnText} ${styles.csv}`} onClick={handleDownload} title={exportSavedBalances ? 'Export saved balances and payment status' : 'Export calculated lessons only; payment status and earlier balances are excluded'}>
+            Download CSV
           </button>
         )}
       </div>
@@ -356,19 +366,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
       {aliasesConflict && <p role="alert">Multiple calendar names map to the same student. Consolidate their lesson charges before collecting or exporting.</p>}
       {!billing.data && <p>Payment status is unavailable until Billing is configured and loaded. Link creation is disabled.</p>}
       {!!rows?.length && !exportSavedBalances && <p>CSV exports the calculated lesson estimate. Saved balances and payment status are included once the month is saved and billing is available.</p>}
-      {billing.data && (billing.data.mode !== 'live' || billing.data.recovery) && <p role="status">Billing is in {billing.data.recovery ? 'recovery' : 'preview'} mode. Records can be reviewed; collection is disabled.</p>}
-      {!!billing.data?.unmatchedReports && <p role="status">{billing.data.unmatchedReports} Grow notifications are awaiting a matching link result. Recover the result from Make before reconciling these reports.</p>}
-      {!!billing.data?.integrationNotices?.length && <details><summary>Payment integration needs review ({billing.data.integrationNotices.length})</summary>
-        {billing.data.integrationNotices.map(notice => <div key={notice.id}><p>{notice.operation} for Grow transaction {notice.transactionId}: {notice.error}</p>
-          {notice.operation === 'approve' && <form onSubmit={async event => {
-            event.preventDefault()
-            const form = event.currentTarget
-            const evidence = String(new FormData(form).get('evidence'))
-            setSaving(true)
-            try { await billing.action('resolveApproval', { jobId: notice.id, evidence }); form.reset() } catch (err) { setActionError(err.message) } finally { setSaving(false) }
-          }}><label>Successful acknowledgement checked in Make <input name="evidence" required minLength={5} maxLength={1000} /></label><button disabled={saving}>Record checked acknowledgement</button></form>}
-        </div>)}
-      </details>}
+      {billing.data && (billing.data.mode !== 'live' || billing.data.recovery) && <p role="status">{COPY.billing.paused(billing.data.recovery ? 'recovery' : 'preview')}</p>}
       {rows?.length > 0 && !currentChargesSaved && <p>Save this month to start tracking its charges. Earlier history counts only if you explicitly record an opening balance. Changes to saved charges require an adjustment under Manage payments.</p>}
 
       {(summary || billing.data) && (

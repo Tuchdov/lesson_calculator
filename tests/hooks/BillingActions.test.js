@@ -4,11 +4,11 @@ import { expect, it, vi } from 'vitest'
 import { BillingActions } from '../../src/components/BillingActions.jsx'
 
 it.each([
-  ['recordManual', 'Record cash / bank payment', 50000],
+  ['recordManual', 'Mark paid', 50000],
   ['openingBalance', 'Record reviewed opening balance', 0],
   ['adjustInvoice', 'Adjust saved charge', 30000],
   ['closeRequest', 'Record closure checked in Grow', undefined],
-  ['reversePayment', 'Record verified refund / correction', 10000],
+  ['reversePayment', 'Correct a payment', 10000],
 ])('%s submits the revision reviewed when the form opened', async (action, button, amountAgorot) => {
   const student = {
     id: 'student123', revision: 2, remainingAgorot: 50000, hold: null, legacy: [], pending: [],

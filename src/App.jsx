@@ -2,12 +2,15 @@ import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useAuth } from './hooks/useAuth.js'
 import { useUserSettings } from './hooks/useUserSettings.js'
 import { useCalendarData } from './hooks/useCalendarData.js'
+import { useBilling } from './hooks/useBilling.js'
 import { normalizeStudentName, currentMonthKey, addStudentMerge, removeStudentMerge } from './lib/calendarPayments.js'
 import { loadCalculation, saveCalculation } from './lib/calculationStore.js'
 import { loadAmountOverrides, loadLessonOverrides, loadReviewResolutions, loadTierOverrides, loadExcludedStudents, choicesToMaps, mapsToChoices, cacheChoices, saveChoice } from './lib/payments.js'
 import { setRemoteChoice } from './lib/settingsClient.js'
+import { attentionCount } from './lib/billing.js'
 import { AuthScreen } from './components/AuthScreen.jsx'
 import { Sidebar } from './components/Sidebar.jsx'
+import { PaymentsPage } from './components/PaymentsPage.jsx'
 import { CalculatorPage } from './components/CalculatorPage.jsx'
 import { CustomPricesPage } from './components/CustomPricesPage.jsx'
 import { SettingsPage } from './components/SettingsPage.jsx'
@@ -15,7 +18,8 @@ import styles from './App.module.css'
 
 /**
  * Root component: owns auth, settings and the per-account override stores, and
- * routes between the calculator, custom prices and settings pages.
+ * routes between the Payments, Bill this month (calculator), Custom Prices
+ * and Settings pages. Payments is the home page.
  * @returns {import('react').ReactNode} The signed-in app, or the sign-in screen.
  */
 export default function App() {
@@ -23,7 +27,7 @@ export default function App() {
   const { settings, saveSettings, isReady, choices, localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice } = useUserSettings(userEmail, getValidAccessToken)
   const [choosing, setChoosing] = useState(false)
   const [chooseError, setChooseError] = useState(null)
-  const [page, setPage] = useState('calculator')
+  const [page, setPage] = useState('payments')
   const [config, setConfig] = useState(null)
   const [dirty, setDirty] = useState(false)
   const [amountOverrides, setAmountOverrides] = useState({})
@@ -32,6 +36,11 @@ export default function App() {
   const [tierOverrides, setTierOverrides] = useState({})
   const [excludedStudents, setExcludedStudents] = useState({})
   const [month, setMonth] = useState(currentMonthKey)
+  // The Payments page's month, separate from the one being billed.
+  const [paymentsMonth, setPaymentsMonth] = useState(currentMonthKey)
+  // Read here, not in PaymentsPage, so the sidebar can count the notices
+  // waiting on the teacher from any page.
+  const payments = useBilling(getValidAccessToken, userEmail, paymentsMonth)
   // Payment-link progress per student; kept here (not in CalculatorPage) so a
   // run that is still in flight when you change pages stays visible. The links
   // themselves live in the billing ledger (useBilling).
@@ -316,7 +325,7 @@ export default function App() {
 
   return (
     <div className={styles.shell}>
-      <Sidebar page={page} onNavigate={handleNavigate} userEmail={userEmail} onSignOut={signOut} />
+      <Sidebar page={page} onNavigate={handleNavigate} userEmail={userEmail} onSignOut={signOut} attention={attentionCount(payments.data)} />
       <main className={styles.main}>
         {syncNotice && <p className={styles.notice} role="alert">{syncNotice}</p>}
         {localCopy && (
@@ -332,6 +341,17 @@ export default function App() {
             </div>
             {chooseError && <p role="alert">{chooseError}</p>}
           </div>
+        )}
+        {page === 'payments' && (
+          <PaymentsPage
+            key={userEmail}
+            billing={payments}
+            month={paymentsMonth}
+            onMonthChange={setPaymentsMonth}
+            customerDetails={settings.customer_details}
+            onCustomerDetailChange={handleCustomerDetailChange}
+            onNavigate={handleNavigate}
+          />
         )}
         {page === 'calculator' && (
           <CalculatorPage

@@ -30,7 +30,8 @@ describe('calculator billing', () => {
     const open = vi.spyOn(window, 'open').mockImplementation(() => null)
     render(createElement(CalculatorPage, props))
     expect(screen.getByText('Saved outstanding: ₪500.00')).toBeTruthy()
-    expect(screen.getByText('₪200.00')).toBeTruthy()
+    expect(screen.getByText('₪500.00')).toBeTruthy()
+    expect(screen.queryByText(/Earlier balance/)).toBeNull()
     fireEvent.click(screen.getByText('📱 שלח'))
     const url = new URL(open.mock.calls[0][0])
     expect(url.searchParams.get('text')).toContain('500')
@@ -70,9 +71,10 @@ describe('calculator billing', () => {
   it('blocks collection while a payment report awaits confirmation', () => {
     useBilling.mockReturnValue(fixture({ students: [{ ...student, hold: 'Check Grow', pending: [{ id: 'event123', transactionId: 'txn123', statusCode: '2', amountAgorot: 50000 }] }] }))
     render(createElement(CalculatorPage, props))
-    expect(screen.getByText('Payment reported — verify')).toBeTruthy()
+    expect(screen.getByText('Check')).toBeTruthy()
     expect(screen.getByText('📱 שלח').disabled).toBe(true)
   })
+
   // Opens Dani's ⇄ panel and merges Dani into Alice Smith.
   async function mergeDaniIntoAlice(props) {
     render(createElement(CalculatorPage, props))

@@ -1,5 +1,5 @@
 import { createElement } from 'react'
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { deferred } from './deferred.js'
 import { loadTierOverrides } from '../../src/lib/payments.js'
@@ -11,6 +11,7 @@ const auth = vi.hoisted(() => ({ userEmail: 'a@example.com' }))
 const calc = vi.hoisted(() => ({ rows: null, summary: null, calculatedWith: null, restore: null, calculate: null }))
 const userSettings = vi.hoisted(() => ({ settings: { custom_prices: {}, customer_details: {}, default_prices: {} }, saveSettings: null }))
 const page = vi.hoisted(() => ({ props: null }))
+const billing = vi.hoisted(() => ({ data: null }))
 
 vi.mock('../../src/hooks/useAuth.js', () => ({
   useAuth: () => ({ accessToken: 'token', userEmail: auth.userEmail, signIn() {}, signOut() {}, error: null, getValidAccessToken: async () => 'token' }),
@@ -29,6 +30,12 @@ vi.mock('../../src/lib/payments.js', async importOriginal => ({
   loadReviewResolutions: vi.fn(async () => ({})),
   loadTierOverrides: vi.fn(),
 }))
+vi.mock('../../src/hooks/useBilling.js', () => ({
+  useBilling: () => ({ data: billing.data, loading: false, error: null, refresh() {}, action() {} }),
+}))
+vi.mock('../../src/components/PaymentsPage.jsx', () => ({
+  PaymentsPage: () => createElement('h2', null, 'Payments page'),
+}))
 // Shows the tier overrides and the month App hands the calculator, and keeps
 // its props so tests can call its handlers.
 vi.mock('../../src/components/CalculatorPage.jsx', () => ({
@@ -41,15 +48,36 @@ vi.mock('../../src/components/CalculatorPage.jsx', () => ({
 }))
 
 /**
- * Renders the calculator.
+ * Renders App and opens Bill this month (Payments is the home page).
  * @returns {Promise<object>} The render result.
  */
 async function renderCalculator() {
   const result = render(createElement(App))
+  fireEvent.click(await screen.findByRole('button', { name: 'Bill this month' }))
   return result
 }
 
 beforeEach(() => { userSettings.choices = null })
+
+describe('App navigation', () => {
+  beforeEach(() => {
+    auth.userEmail = 'a@example.com'
+    Object.assign(calc, { rows: null, summary: null, calculatedWith: null, restore: vi.fn(() => false) })
+    vi.stubGlobal('fetch', vi.fn(async () => ({ json: async () => ({ prices: {} }) })))
+    loadTierOverrides.mockResolvedValue({})
+    billing.data = null
+  })
+
+  // Value: protects=the teacher lands on who owes what, and sees waiting billing notices from any page; fails_when=the default page reverts to the calculator or the badge count drops notices; why_new=payments-first redesign; seam=useBilling mock
+  it('opens on Payments and badges the notices that need attention', async () => {
+    billing.data = { month: '2026-11', unmatchedReports: 3, integrationNotices: [{ id: 'j1' }], students: [] }
+    render(createElement(App))
+    expect(await screen.findByText('Payments page')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Payments, 2 notices need attention' }).getAttribute('aria-current')).toBe('page')
+    fireEvent.click(screen.getByRole('button', { name: 'Bill this month' }))
+    expect(await screen.findByTestId('month')).toBeTruthy()
+  })
+})
 
 describe('App per-account stores', () => {
   beforeEach(() => {
