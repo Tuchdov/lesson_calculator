@@ -155,6 +155,12 @@ Deno.test('fitsInvoiceLimit: a short template fits', () => {
   assertEquals(fitsInvoiceLimit('רחל כהן', 'שיעורים - {student} - {month}'), true)
 })
 
+Deno.test('fitsInvoiceLimit: checks the lesson count after substitution', () => {
+  const template = 'a'.repeat(199) + '{lessons}'
+  assertEquals(fitsInvoiceLimit('רחל כהן', template, 4), true)
+  assertEquals(fitsInvoiceLimit('רחל כהן', template, 12), false)
+})
+
 Deno.test('fitsInvoiceLimit: checks the longest month name, not just one', () => {
   // "ספטמבר"/"אוקטובר"/"נובמבר" are 6–7 letters, "מאי" is 3: a template at the
   // limit in May overflows in October.
@@ -386,6 +392,14 @@ Deno.test('savePaymentLink: stores the inputs a link was minted with', async () 
 // Value: protects=a student name that contains "{month}" shows up as typed in the invoice text instead of being replaced by the month; fails_when={student} and {month} are substituted in two passes on the same string; why_new=sequential replaceAll re-scanned the inserted name; seam=none
 Deno.test('buildGrowDescription: tokens inside an inserted name are not substituted again', () => {
   assertEquals(buildGrowDescription('דנה {month}', '2026-08', 'שיעורים - {student} - {month}'), 'שיעורים - דנה {month} - אוגוסט')
+})
+
+Deno.test('linkInputs: refreshes old invoice links and tracks the count only when the invoice uses it', () => {
+  const fields = { payerName: 'דנה לוי', invoiceDescription: '{lessons} שיעורים' }
+  const current = linkInputs({ ...fields, numberOfLessons: 4 })
+  assertEquals(current === linkInputs(fields), false)
+  assertEquals(current === linkInputs({ ...fields, numberOfLessons: 5 }), false)
+  assertEquals(linkInputs({ numberOfLessons: 4 }), linkInputs({ numberOfLessons: 5 }))
 })
 
 // Value: protects=the per-record name scan is cached per record object without going stale: repeated calls agree, a new record object (what every save produces) is rescanned, and months and suffixes do not share a cache entry; fails_when=the cache is keyed on the month or suffix alone or reused across record objects, so a just-saved link or answer is not found; why_new=invoiceRecordNames now caches its scan; seam=none

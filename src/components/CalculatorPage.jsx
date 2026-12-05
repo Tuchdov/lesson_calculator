@@ -146,8 +146,9 @@ export function CalculatorPage({ getAccessToken, config, calendar, month, onMont
     const name = payerName(details, row)
     const lessonStudent = lessonStudentName(row)
     const invoiceDescription = invoiceTemplateFor(details, defaultInvoiceDescription)
-    const inputs = linkInputs({ payerName: name, phone: details.phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription })
-    return { name, lessonStudent, invoiceDescription, inputs }
+    const numberOfLessons = billedLessonCount(row, reviewResolutions, summary.month)
+    const inputs = linkInputs({ payerName: name, phone: details.phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription, numberOfLessons })
+    return { name, lessonStudent, invoiceDescription, numberOfLessons, inputs }
   }
 
   const handlePrepareAll = async () => {
@@ -170,7 +171,7 @@ export function CalculatorPage({ getAccessToken, config, calendar, month, onMont
       return next
     })
 
-    await runWithConcurrency(eligible, PREPARE_CONCURRENCY, async ({ row, details, phone, name, lessonStudent, invoiceDescription, inputs, amount }) => {
+    await runWithConcurrency(eligible, PREPARE_CONCURRENCY, async ({ row, details, phone, name, lessonStudent, invoiceDescription, numberOfLessons, inputs, amount }) => {
       try {
         const link = await requestPaymentLink(getAccessToken, {
           studentName: name,
@@ -178,7 +179,7 @@ export function CalculatorPage({ getAccessToken, config, calendar, month, onMont
           phone,
           amount,
           month: summary.month,
-          numberOfLessons: billedLessonCount(row, reviewResolutions, summary.month),
+          numberOfLessons,
           paymentProfile: details.payment_profile,
           invoiceDescription,
           previewImage,
