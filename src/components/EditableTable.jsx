@@ -4,7 +4,7 @@ import { hasFullName, invoiceRecord, invoiceRecordNames, isValidAmount } from '.
 import { BillingActions } from './BillingActions.jsx'
 import { billingStatus, formatMoney } from '../lib/billing.js'
 import { TYPE_LABEL } from '../lib/priceConstants.js'
-import { resolveRowPrices, effectiveStudentType, computeRowAmount, detailsFor, billedLessonCount, reviewKey, reviewResolution, storedReviewResolution, storedReviewNames, reviewItemAmount, baseLessonPrice, proRataPrice, defaultReviewMode, payerName } from '../lib/rowPricing.js'
+import { resolveRowPrices, effectiveStudentType, computeRowAmount, detailsFor, billedLessonCount, reviewResolution, storedReviewResolution, storedReviewNames, reviewItemAmount, baseLessonPrice, proRataPrice, defaultReviewMode, payerName } from '../lib/rowPricing.js'
 import styles from './EditableTable.module.css'
 
 const DURATION_COLS = ['60', '45', '30']
@@ -194,6 +194,10 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
       setEditingAmount(false)
       return
     }
+    if (v < 0) {
+      setAmountSaveError('Enter 0 or more')
+      return
+    }
     try {
       await onAmountOverrideChange?.(month, row.student, Math.round(v * 100) / 100)
       setEditingAmount(false)
@@ -288,8 +292,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     for (const d of DURATION_COLS) {
       const raw = (countDraft[d] ?? '').trim()
       const v = raw === '' ? 0 : Number(raw)
-      if (!Number.isInteger(v) || v < 0) {
-        setCountSaveError('Enter whole numbers (0 or more)')
+      if (!Number.isInteger(v) || v < 0 || v > 1000) {
+        setCountSaveError('Enter whole numbers from 0 to 1000')
         return
       }
       counts[d] = v
@@ -780,8 +784,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
                     // Answers under older spellings are cleared, so the one
                     // just saved (or the cleared state) is what shows.
                     const older = storedReviewNames(item, reviewResolutions, month, row).filter(n => n !== row.student)
-                    await onReviewResolutionChange?.(reviewKey(month, row.student, item.id), resolution)
-                    for (const name of older) await onReviewResolutionChange?.(reviewKey(month, name, item.id), null)
+                    await onReviewResolutionChange?.(month, row.student, item.id, resolution)
+                    for (const name of older) await onReviewResolutionChange?.(month, name, item.id, null)
                     // The last open item answered: the row is settled, so the panel closes.
                     const othersSettled = row.review_items.every(other => other.id === item.id || reviewResolution(other, reviewResolutions, month, row))
                     if (resolution && othersSettled) setExpandedRow(null)

@@ -62,3 +62,22 @@ function csvCell(value) {
   }
   return str
 }
+
+/**
+ * Downloads a file the page built. The link is attached while it is clicked
+ * and the object URL revoked a moment later, since some browsers cancel a
+ * download whose URL is revoked in the same tick.
+ * @param {Blob} blob The file's contents.
+ * @param {string} filename The name to save it under.
+ * @returns {void}
+ */
+export function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}

@@ -4,6 +4,7 @@ import { DEFAULT_CANCELLED_KEYWORDS, DEFAULT_PAID_CANCELLATION_PHRASES, DEFAULT_
 import { TYPES, TYPE_LABEL } from '../lib/priceConstants.js'
 import { buildGrowDescription, fitsInvoiceLimit, MAX_INVOICE_DESCRIPTION } from '../lib/payments.js'
 import { uploadPreviewImage } from '../lib/previewImageClient.js'
+import { downloadBlob } from '../lib/csvExport.js'
 import styles from './SettingsPage.module.css'
 
 const DURATION_LABELS = { '60': '60 min', '45': '45 min', '30': '30 min' }
@@ -36,10 +37,12 @@ function initialList(saved, defaults) {
 /**
  * Settings: default prices, the WhatsApp message and invoice text, the preview
  * photo, and the phrase lists that decide which events count.
- * @param {object} props config, settings, onSave and getAccessToken.
+ * Also where the teacher backs up everything saved for her account.
+ * @param {object} props config, settings, onSave, getAccessToken and
+ *   exportData (returns the backup to download).
  * @returns {import('react').ReactNode} The page.
  */
-export function SettingsPage({ config, settings, onSave, getAccessToken }) {
+export function SettingsPage({ config, settings, onSave, getAccessToken, exportData }) {
   const [prices, setPrices] = useState(() => initialPrices(settings, config))
   const [messageTemplate, setMessageTemplate] = useState(
     () => settings?.default_message || DEFAULT_MESSAGE_TEMPLATE
@@ -54,6 +57,7 @@ export function SettingsPage({ config, settings, onSave, getAccessToken }) {
   const [imageUploading, setImageUploading] = useState(false)
   const [imageError, setImageError] = useState('')
   const [saved, setSaved] = useState(false)
+  const [saveError, setSaveError] = useState(null)
 
   const handlePrice = (type, duration, value) => {
     setPrices(prev => ({
@@ -108,7 +112,9 @@ export function SettingsPage({ config, settings, onSave, getAccessToken }) {
         cleaned[type][d] = isNaN(v) ? config?.prices?.[type]?.[d] : v
       }
     }
-    await onSave({
+    setSaveError(null)
+    try {
+      await onSave({
       ...settings,
       default_prices: cleaned,
       default_message: messageTemplate,
@@ -118,9 +124,19 @@ export function SettingsPage({ config, settings, onSave, getAccessToken }) {
       cancelled_keywords: keywords,
       lesson_keywords: lessonKeywords,
       makeup_phrases: makeupPhrases,
-    })
-    setSaved(true)
+      })
+      setSaved(true)
+    } catch (err) {
+      setSaved(false)
+      setSaveError(err?.message || "Couldn't save — please try again.")
+    }
   }
+
+  /** Downloads everything saved for the account as a JSON backup. */
+  const handleExport = () => {
+    downloadBlob(new Blob([JSON.stringify(exportData(), null, 2)], { type: 'application/json' }), `lesson-calculator-settings-${currentMonthKey()}.json`)
+  }
+
 
   const preview = buildPaymentMessage(SAMPLE_STUDENT, 300, currentMonthKey(), messageTemplate, 4)
   const invoicePreview = buildGrowDescription(SAMPLE_STUDENT, currentMonthKey(), invoiceTemplate.trim() || undefined)
@@ -300,8 +316,14 @@ export function SettingsPage({ config, settings, onSave, getAccessToken }) {
       />
 
       <div className={styles.footer}>
-        {saved && <span className={styles.savedMsg}>Saved!</span>}
+        {saveError && <span className={styles.fieldError} role="alert">{saveError}</span>}
+        {saved && !saveError && <span className={styles.savedMsg}>Saved!</span>}
         <button className={styles.btnPrimary} onClick={handleSave}>Save settings</button>
+        {exportData && (
+          <button className={styles.resetBtn} onClick={handleExport} title="Prices, contacts, messages, invoice text, merges and this account's per-month choices">
+            Export my settings
+          </button>
+        )}
       </div>
     </div>
   )

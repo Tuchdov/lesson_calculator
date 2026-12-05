@@ -5,6 +5,7 @@
 ### Added
 - Save invoices and review paid, unpaid, and carried balances in a durable billing ledger.
 - Keep settings (prices, contacts, messages, invoice text, merges) and per-month choices in the database, so they follow the teacher to any browser or device; this browser's setup moves over on first sign-in (migration 004).
+- Export my settings: download everything saved for the account as a JSON backup.
 - Changes made while the server can't be reached are kept in this browser and sent on the next sync; a settings change made on an outdated copy is offered for the teacher to choose, on every page and across reloads.
 - Record cash or bank payments, checked Grow reports, charge adjustments, and verified refunds.
 - Review historical links and recover payment requests after interrupted creation.

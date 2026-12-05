@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import { STALE_SAVE_MESSAGE } from '../hooks/useUserSettings.js'
 import { validateIsraeliPhone } from '../lib/whatsapp.js'
 import { PAYMENT_PROFILES, DEFAULT_PAYMENT_PROFILE, isValidPaymentProfile, fitsInvoiceLimit, MAX_INVOICE_DESCRIPTION } from '../lib/payments.js'
 import { DURATION_LABELS, TYPES, TYPE_LABEL } from '../lib/priceConstants.js'
@@ -290,7 +291,7 @@ export function CustomPricesPage({ settings, onSave, availableStudents = [], onD
       setSaveError(
         err?.name === 'QuotaExceededError'
           ? "Couldn't save — storage is full."
-          : "Couldn't save — please try again."
+          : err?.message === STALE_SAVE_MESSAGE ? err.message : "Couldn't save — please try again."
       )
     }
   }

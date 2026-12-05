@@ -3,6 +3,7 @@ import { act, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { deferred } from './deferred.js'
 import { loadTierOverrides } from '../../src/lib/payments.js'
+import { setRemoteChoice } from '../../src/lib/settingsClient.js'
 import { loadCalculation, saveCalculation } from '../../src/lib/calculationStore.js'
 import App from '../../src/App.jsx'
 
@@ -15,8 +16,9 @@ vi.mock('../../src/hooks/useAuth.js', () => ({
   useAuth: () => ({ accessToken: 'token', userEmail: auth.userEmail, signIn() {}, signOut() {}, error: null, getValidAccessToken: async () => 'token' }),
 }))
 vi.mock('../../src/hooks/useUserSettings.js', () => ({
-  useUserSettings: () => ({ settings: userSettings.settings, saveSettings: (...args) => userSettings.saveSettings?.(...args), isReady: true }),
+  useUserSettings: () => ({ settings: userSettings.settings, choices: userSettings.choices, saveSettings: (...args) => userSettings.saveSettings?.(...args), isReady: true }),
 }))
+vi.mock('../../src/lib/settingsClient.js', () => ({ setRemoteChoice: vi.fn(async () => ({ saved: true })) }))
 vi.mock('../../src/hooks/useCalendarData.js', () => ({
   useCalendarData: () => ({ rows: calc.rows, summary: calc.summary, loading: false, error: null, calculate: (...args) => calc.calculate?.(...args), reset() {}, restore: calc.restore, calculatedWith: calc.calculatedWith }),
 }))
@@ -38,11 +40,38 @@ vi.mock('../../src/components/CalculatorPage.jsx', () => ({
   },
 }))
 
+/**
+ * Renders the calculator.
+ * @returns {Promise<object>} The render result.
+ */
+async function renderCalculator() {
+  const result = render(createElement(App))
+  return result
+}
+
+beforeEach(() => { userSettings.choices = null })
+
 describe('App per-account stores', () => {
   beforeEach(() => {
     auth.userEmail = 'a@example.com'
     Object.assign(calc, { rows: null, summary: null, calculatedWith: null, restore: vi.fn(() => false) })
     vi.stubGlobal('fetch', vi.fn(async () => ({ json: async () => ({ prices: {} }) })))
+    loadTierOverrides.mockResolvedValue({})
+  })
+
+  it('shows a remotely saved choice and retains other choices when the browser store is blocked', async () => {
+    userSettings.choices = [{ month: '2026-03', kind: 'tier', key: 'Noa', value: 'regular' }]
+    await renderCalculator()
+    await vi.waitFor(() => expect(page.props.tierOverrides).toEqual({ '2026-03:Noa': 'regular' }))
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked') })
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked') })
+    await act(() => page.props.onTierOverrideChange('2026-03', 'Dana', 'regular'))
+    expect(setRemoteChoice).toHaveBeenCalledWith(expect.any(Function), 'a@example.com', { month: '2026-03', kind: 'tier', key: 'Dana', value: 'regular' })
+    expect(page.props.tierOverrides).toEqual({ '2026-03:Noa': 'regular', '2026-03:Dana': 'regular' })
+    await act(() => page.props.onTierOverrideChange('2026-03', 'Dana', null))
+    expect(page.props.tierOverrides).toEqual({ '2026-03:Noa': 'regular' })
+    read.mockRestore()
+    write.mockRestore()
   })
 
   // Value: protects=a discount granted under one account never prices another account's invoices; fails_when=a slow load for the earlier account resolves after the switch and its overrides replace the current account's; why_new=account switch race; seam=payments.js loaders
@@ -51,7 +80,7 @@ describe('App per-account stores', () => {
     const second = deferred()
     loadTierOverrides.mockImplementation(email => (email === 'a@example.com' ? first : second).promise)
 
-    const { rerender } = render(createElement(App))
+    const { rerender } = await renderCalculator()
     await screen.findByTestId('tiers')
 
     auth.userEmail = 'b@example.com'
@@ -67,7 +96,7 @@ describe('App per-account stores', () => {
     const second = deferred()
     loadTierOverrides.mockImplementation(async email => (email === 'a@example.com' ? { '2026-03:Alice': 'regular' } : second.promise))
 
-    const { rerender } = render(createElement(App))
+    const { rerender } = await renderCalculator()
     await vi.waitFor(async () => expect(JSON.parse((await screen.findByTestId('tiers')).textContent)).toEqual({ '2026-03:Alice': 'regular' }))
 
     auth.userEmail = 'b@example.com'
@@ -94,7 +123,7 @@ describe('App saved calculation', () => {
   // Value: protects=reopening the site shows the account's last calculation and its month; fails_when=App never loads the saved calculation or leaves the month picker on today; why_new=calculations now survive closing the site; seam=localStorage via calculationStore
   it('restores the last calculation and its month on sign-in', async () => {
     await saveCalculation('a@example.com', saved)
-    render(createElement(App))
+    await renderCalculator()
     await vi.waitFor(() => expect(calc.restore).toHaveBeenCalledWith(saved))
     await vi.waitFor(() => expect(screen.getByTestId('month').textContent).toBe('2025-11'))
   })
@@ -102,7 +131,7 @@ describe('App saved calculation', () => {
   // Value: protects=a calculated table is saved for the account it belongs to, so it's there after a reload; fails_when=App doesn't persist rows, or saves them under another account; why_new=calculations now survive closing the site; seam=localStorage via calculationStore
   it('saves the calculated table for the signed-in account', async () => {
     Object.assign(calc, { rows: saved.rows, summary: saved.summary })
-    render(createElement(App))
+    await renderCalculator()
     await vi.waitFor(async () => expect(await loadCalculation('a@example.com')).toEqual(saved))
     expect(await loadCalculation('b@example.com')).toBeNull()
   })
@@ -115,7 +144,7 @@ describe('App student merges', () => {
       rows: [], summary: { month: '2026-03', students: 0, total_amount_due: 0 }, calculatedWith: null,
       restore: vi.fn(() => false), calculate: vi.fn(async () => {}),
     })
-    userSettings.saveSettings = vi.fn(async () => {})
+    userSettings.saveSettings = vi.fn(async update => { if (typeof update === 'function') update(userSettings.settings) })
     userSettings.settings = { custom_prices: {}, customer_details: {}, default_prices: {}, student_merges: {} }
     vi.stubGlobal('fetch', vi.fn(async () => ({ json: async () => ({ prices: {} }) })))
     loadTierOverrides.mockResolvedValue({})
@@ -123,16 +152,17 @@ describe('App student merges', () => {
 
   // Value: protects=a merge or unmerge starts at the month on screen, so months before it keep billing as they were; fails_when=App drops the month and the change is saved undated or for another month; why_new=merges now record months; seam=useUserSettings/useCalendarData mocks
   it('merges and unmerges from the calculated month on', async () => {
-    const { rerender } = render(createElement(App))
+    const { rerender } = await renderCalculator()
     await screen.findByTestId('month')
     await act(() => page.props.onMergeStudents('Dani', 'Daniel Cohen'))
-    const merged = userSettings.saveSettings.mock.calls[0][0].student_merges
+    // Saves are updaters, applied to the latest saved copy.
+    const merged = userSettings.saveSettings.mock.calls[0][0](userSettings.settings).student_merges
     expect(merged).toEqual({ Dani: [{ into: 'Daniel Cohen', from: '2026-03' }] })
     expect(calc.calculate).toHaveBeenCalledWith('2026-03', expect.objectContaining({ student_merges: merged }))
 
     userSettings.settings = { ...userSettings.settings, student_merges: { Dan: [{ into: 'Daniel Cohen', from: '2026-01' }] } }
     rerender(createElement(App))
     await act(() => page.props.onUnmergeStudent('Dan'))
-    expect(userSettings.saveSettings.mock.calls[1][0].student_merges).toEqual({ Dan: [{ into: 'Daniel Cohen', from: '2026-01', until: '2026-03' }] })
+    expect(userSettings.saveSettings.mock.calls[1][0](userSettings.settings).student_merges).toEqual({ Dan: [{ into: 'Daniel Cohen', from: '2026-01', until: '2026-03' }] })
   })
 })

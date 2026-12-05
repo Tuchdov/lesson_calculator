@@ -156,7 +156,7 @@ describe('EditableTable review answers while stale', () => {
     render(createElement(EditableTable, baseProps({ rows: [reviewRow], reviewResolutions: stored, onReviewResolutionChange })))
     await act(async () => { fireEvent.click(screen.getByText(/\+₪0 extra/)) })
     await act(async () => { fireEvent.click(screen.getByText('שמור')) })
-    expect(onReviewResolutionChange).toHaveBeenCalledWith(`${month}:Dana Levy:e1`, { mode: 'free' })
+    expect(onReviewResolutionChange).toHaveBeenCalledWith(month, 'Dana Levy', 'e1', { mode: 'free' })
   })
 })
 
@@ -169,7 +169,7 @@ describe('EditableTable review panel', () => {
     render(createElement(EditableTable, baseProps({ rows: [{ ...cleanRow, review_items: [reviewItem] }], onReviewResolutionChange })))
     await act(async () => { fireEvent.click(screen.getByText(/1 not counted/)) })
     await act(async () => { fireEvent.click(screen.getByText('שמור')) })
-    expect(onReviewResolutionChange).toHaveBeenCalledWith(`${month}:Dana Levy:e1`, { mode: 'prorata' })
+    expect(onReviewResolutionChange).toHaveBeenCalledWith(month, 'Dana Levy', 'e1', { mode: 'prorata' })
     expect(screen.queryByText('שמור')).toBeNull()
   })
 
