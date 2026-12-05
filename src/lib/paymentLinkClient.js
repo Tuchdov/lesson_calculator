@@ -10,12 +10,12 @@
  * @returns {Promise<string>} The payment link; throws with `retryable` and
  *   `status` on failure.
  */
-export async function requestPaymentLink(getAccessToken, { studentName, phone, amount, month, numberOfLessons, paymentProfile, invoiceDescription, lessonStudent, previewImage }) {
+export async function requestPaymentLink(getAccessToken, { studentName, phone, amount, month, numberOfLessons, paymentProfile, invoiceDescription, lessonStudent, previewImage, alternativeLink }) {
   const token = await getAccessToken()
   const res = await fetch('/api/create-payment-link', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ studentName, phone, amount, month, numberOfLessons, paymentProfile, invoiceDescription, lessonStudent, previewImage }),
+    body: JSON.stringify({ studentName, phone, amount, month, numberOfLessons, paymentProfile, invoiceDescription, lessonStudent, previewImage, alternativeLink }),
   })
   const body = await res.json().catch(() => ({}))
   if (!res.ok) {

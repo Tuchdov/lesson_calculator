@@ -115,6 +115,23 @@ describe('EditableTable with a ready link', () => {
   })
 })
 
+it('saves the wrapped alternative link and sends it in WhatsApp', async () => {
+  const onPaymentLinkChange = vi.fn().mockResolvedValue(undefined)
+  const wrapped = 'https://calc.example.com/api/pay?g=alternative&t=title&s=signature'
+  requestPaymentLink.mockResolvedValue(wrapped)
+  const props = baseProps({ onPaymentLinkChange, defaultMessage: 'Pay here: {link}' })
+  const { rerender } = render(createElement(EditableTable, props))
+  fireEvent.click(screen.getByText('קישור חלופי'))
+  fireEvent.change(screen.getByLabelText('קישור Grow חלופי:'), { target: { value: 'https://pay.grow.link/alternative' } })
+  await act(async () => { fireEvent.click(screen.getByText('שמור')) })
+  expect(requestPaymentLink).toHaveBeenCalledWith(props.getAccessToken, expect.objectContaining({ alternativeLink: 'https://pay.grow.link/alternative', month }))
+  expect(onPaymentLinkChange).toHaveBeenCalledWith(month, 'Dana Levy', wrapped, 200, expect.any(String))
+  const inputs = onPaymentLinkChange.mock.calls[0][4]
+  rerender(createElement(EditableTable, { ...props, paymentLinks: { [`${month}:Dana Levy`]: { link: wrapped, amount: 200, inputs } } }))
+  fireEvent.click(screen.getByText('📱 שלח'))
+  expect(new URL(window.open.mock.calls[0][0]).searchParams.get('text')).toBe(`Pay here: ${wrapped}`)
+})
+
 describe('EditableTable review answers while stale', () => {
   const reviewRow = { ...cleanRow, review_items: [reviewItem] }
   const stored = { [`${month}:Dana Levy:e1`]: { mode: 'free' } }

@@ -390,6 +390,35 @@ Deno.test('createPaymentLink: without lessonStudent, student_name falls back to 
 
 // ── WhatsApp preview link ────────────────────────────────────────────────
 
+Deno.test('createPaymentLink: wraps an entered Grow link with the invoice title and photo without calling Make', async () => {
+  const image = 'https://abc123xyz.public.blob.vercel-storage.com/preview/photo.jpg'
+  let calls = 0
+  const fetchImpl = async () => {
+    calls++
+    if (calls > 1) throw new Error('Make must not be called')
+    return tokeninfoOk()
+  }
+  const { link } = await createPaymentLink(baseArgs({
+    fetchImpl, webhookUrl: undefined, alternativeLink: 'https://pay.grow.link/alternative~123',
+    lessonStudent: 'ענבר', numberOfLessons: 4, invoiceDescription: 'ייעוץ - {student} - {month} - {lessons}',
+    previewImage: image, linkSecret: 'secret', baseUrl: 'https://calc.example.com',
+  }))
+  assertEquals(new URL(link).pathname, '/api/pay')
+  assertEquals(await readPaymentLink(Object.fromEntries(new URL(link).searchParams), 'secret'), {
+    growUrl: 'https://pay.grow.link/alternative~123', title: 'ייעוץ - ענבר - אוגוסט - 4', image,
+  })
+  assertEquals(calls, 1)
+})
+
+Deno.test('createPaymentLink: rejects invalid alternative links and missing signing configuration', async () => {
+  for (const alternativeLink of ['https://example.com/x', 'https://pay.grow.link/id?x=1']) {
+    const err = await assertRejects(() => createPaymentLink(baseArgs({ fetchImpl: queueFetch([tokeninfoOk()]), alternativeLink, linkSecret: 'secret', baseUrl: 'https://calc.example.com' })), ServiceError)
+    assertEquals(err.status, 400)
+  }
+  const err = await assertRejects(() => createPaymentLink(baseArgs({ fetchImpl: queueFetch([tokeninfoOk()]), alternativeLink: 'https://pay.grow.link/id' })), ServiceError)
+  assertEquals(err.status, 500)
+})
+
 // Value: protects=the student gets our /api/pay link whose title is the invoice text; fails_when=the raw Grow link is returned or the title isn't the custom invoice text; why_new=new feature; seam=none
 Deno.test('createPaymentLink: with a link secret, returns a signed /api/pay link carrying the invoice text', async () => {
   const fetchImpl = queueFetch([tokeninfoOk(), makeOk('https://pay.grow.link/abc~123')])
