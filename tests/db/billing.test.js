@@ -44,9 +44,9 @@ test('migrations are repeatable, detect changed versions, and rollback a failed 
   const migrations = await readMigrations()
   await migrate(db, migrations)
   await assert.rejects(migrate(db, [{ ...migrations[0], checksum: 'changed' }]), /modified/)
-  await assert.rejects(migrate(db, [...migrations, { version: 4, checksum: 'bad', sql: 'CREATE TABLE should_rollback(id TEXT); INSERT INTO nonexistent VALUES(1)' }]))
+  await assert.rejects(migrate(db, [...migrations, { version: 5, checksum: 'bad', sql: 'CREATE TABLE should_rollback(id TEXT); INSERT INTO nonexistent VALUES(1)' }]))
   assert.equal(await one(db, "SELECT name FROM sqlite_master WHERE name='should_rollback'"), null)
-  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM schema_migrations')).n, 3)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM schema_migrations')).n, 4)
 })
 
 test('partial payments carry once across months and never create a duplicated charge', async t => {

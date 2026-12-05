@@ -7,7 +7,8 @@ import { sha256Hex } from './userSettings.js'
  * @param {string} path The endpoint.
  * @param {object} [body] JSON body; omitted for a GET.
  * @param {object} [options] signal and owner.
- * @returns {Promise<object>} The response body; throws with the server's error.
+ * @returns {Promise<object>} The response body; throws with the server's
+ *   error, its `status` and the response `body`.
  */
 export async function billingRequest(getAccessToken, path, body, { signal, owner } = {}) {
   if (!owner) throw new Error('Sign in to load Billing.')
@@ -19,7 +20,7 @@ export async function billingRequest(getAccessToken, path, body, { signal, owner
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
   const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(data.error || `Billing request failed (${response.status}).`)
+  if (!response.ok) throw Object.assign(new Error(data.error || `Billing request failed (${response.status}).`), { status: response.status, body: data })
   return data
 }
 

@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useUserSettings } from '../../src/hooks/useUserSettings.js'
 import { loadUserSettings, saveUserSettings } from '../../src/lib/userSettings.js'
@@ -145,7 +145,7 @@ describe('useUserSettings', () => {
 
     let saving
     act(() => { saving = result.current.saveSettings(next) })
-    expect(saveUserSettings).toHaveBeenCalledWith('alice@example.com', next)
+    await waitFor(() => expect(saveUserSettings).toHaveBeenCalledWith('alice@example.com', next))
     expect(result.current.settings).toEqual(saved)
     await act(async () => {
       save.resolve()

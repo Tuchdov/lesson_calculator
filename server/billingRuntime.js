@@ -2,10 +2,12 @@ import { timingSafeEqual } from 'node:crypto'
 import { createDatabase, one } from '../src/api/db.js'
 import { createBillingRepository } from '../src/api/billingRepository.js'
 import { createPaymentEvents } from '../src/api/paymentEvents.js'
+import { createSettingsRepository } from '../src/api/settingsRepository.js'
 import { ServiceError } from '../src/api/serviceError.js'
 import { verifyCaller } from '../src/api/verifyCaller.js'
 
 let database
+let databaseUrl
 export function config() {
   const env = process.env
   return {
@@ -14,13 +16,39 @@ export function config() {
     webhookUrl: env.MAKE_WEBHOOK_URL, linkSecret: env.PAY_LINK_SECRET, approvalReplaySafe: env.GROW_APPROVAL_REPLAY_SAFE === 'true',
   }
 }
-export async function runtime() {
-  database ??= createDatabase({ url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN })
+// The minimum schema this code needs (db/migrations).
+const SCHEMA_VERSION = 4
+
+/**
+ * The database, once its migrations support this code. Settings need only this;
+ * billing also needs runtime()'s environment check.
+ * @returns {Promise<object>} The libSQL client.
+ */
+async function migratedDatabase() {
+  // One client per database URL, reused across requests in a warm function.
+  if (databaseUrl !== process.env.TURSO_DATABASE_URL) {
+    database = createDatabase({ url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN })
+    databaseUrl = process.env.TURSO_DATABASE_URL
+  }
   let version
   try { version = await one(database, 'SELECT MAX(version) AS version FROM schema_migrations') } catch {
     throw new ServiceError(503, 'Run the billing database migrations before using Billing.')
   }
-  if (version?.version !== 3) throw new ServiceError(503, 'Unsupported billing database version. Run the billing database migrations.')
+  if (!(version?.version >= SCHEMA_VERSION)) throw new ServiceError(503, 'Unsupported billing database version. Run the billing database migrations.')
+  return database
+}
+
+/**
+ * The teacher's settings store. Works before Grow/Make are set up and in any
+ * billing mode, since settings don't move money.
+ * @returns {Promise<{settings: object}>} The settings repository.
+ */
+export async function storageRuntime() {
+  return { settings: createSettingsRepository(await migratedDatabase()) }
+}
+
+export async function runtime() {
+  await migratedDatabase()
   const options = config()
   const control = await one(database, 'SELECT environment,merchant FROM billing_control WHERE id=1')
   if (control?.environment !== options.environment || control?.merchant !== options.merchant) throw new ServiceError(503, 'Billing database belongs to another environment/merchant or has not been configured.')
@@ -67,7 +95,9 @@ export function endpoint(methods, work) {
     try {
       return res.status(200).json(await work(req))
     } catch (err) {
-      return res.status(err instanceof ServiceError ? err.status : 500).json({ error: err instanceof ServiceError ? err.message : 'Billing could not complete this action. Refresh or review its status before retrying.', retryable: !!err.retryable })
+      if (!(err instanceof ServiceError)) return res.status(500).json({ error: 'Billing could not complete this action. Refresh or review its status before retrying.', retryable: !!err.retryable })
+      // A refused settings save carries the newer copy, so the browser can reload it.
+      return res.status(err.status).json({ error: err.message, retryable: !!err.retryable, ...(err.current !== undefined ? { current: err.current } : {}) })
     }
   }
 }

@@ -1,0 +1,325 @@
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { useUserSettings, STALE_SAVE_MESSAGE, SYNC_TIMEOUT_MS } from '../../src/hooks/useUserSettings.js'
+import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices } from '../../src/lib/settingsClient.js'
+import { DEFAULT_SETTINGS, saveUserSettings, loadUserSettings, sha256Hex } from '../../src/lib/userSettings.js'
+import { saveAmountOverride, saveChoice, loadPending, queuePendingSettings, clearPending } from '../../src/lib/payments.js'
+
+vi.mock('../../src/lib/payments.js', async importOriginal => {
+  const original = await importOriginal()
+  return { ...original, clearPending: vi.fn(original.clearPending) }
+})
+
+vi.mock('../../src/lib/settingsClient.js', async importOriginal => ({
+  settingsDoc: (await importOriginal()).settingsDoc,
+  loadRemote: vi.fn(),
+  saveRemoteSettings: vi.fn(),
+  importLocal: vi.fn(),
+  mergeRemoteChoices: vi.fn(),
+}))
+
+const email = 'teacher@example.com'
+const token = async () => 'token'
+const browser = { ...DEFAULT_SETTINGS, default_message: 'from this browser', custom_prices: { Dana: { 60: 200, 45: 150, 30: 100 } } }
+const savedDoc = { ...DEFAULT_SETTINGS, default_message: 'saved on the server' }
+
+/**
+ * Renders the hook for the teacher and waits for the first sync to settle.
+ * @returns {Promise<object>} The renderHook result.
+ */
+async function synced() {
+  const hook = renderHook(() => useUserSettings(email, token))
+  await waitFor(() => expect(hook.result.current.isReady).toBe(true))
+  return hook
+}
+
+beforeEach(async () => {
+  localStorage.clear()
+  vi.clearAllMocks()
+  clearPending.mockImplementation((await vi.importActual('../../src/lib/payments.js')).clearPending)
+  saveRemoteSettings.mockImplementation(async (_t, _o, settings, baseVersion) => ({ doc: settings, version: baseVersion + 1 }))
+  mergeRemoteChoices.mockImplementation(async (_t, _o, choices) => ({ skipped: 0, choices }))
+  vi.useRealTimers()
+})
+
+describe('useUserSettings synced with the server', () => {
+  it('preserves browser settings and sends local choices when another device wins the import race', async () => {
+    await saveUserSettings(email, browser)
+    await queuePendingSettings(email, browser)
+    await saveAmountOverride(email, '2026-11', 'Noa', 150)
+    await saveChoice(email, { kind: 'amount', month: '2026-11', key: 'Dana', value: 200 }, null)
+    loadRemote.mockResolvedValue({ settings: null, choices: [] })
+    importLocal.mockResolvedValue({ imported: false, settings: { doc: savedDoc, version: 1 }, choices: [] })
+    const first = await synced()
+    expect(first.result.current.settings).toEqual(savedDoc)
+    expect(first.result.current.localCopy).toEqual(browser)
+    expect(saveRemoteSettings).not.toHaveBeenCalled()
+    expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, expect.arrayContaining([{ month: '2026-11', kind: 'amount', key: 'Noa', value: 150 }]), false, expect.any(AbortSignal))
+    expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, [{ month: '2026-11', kind: 'amount', key: 'Dana', value: 200 }], true, expect.any(AbortSignal))
+    expect(await loadPending(email)).toEqual({ settings: null, choices: [] })
+    first.unmount()
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 1 }, choices: [] })
+    expect((await synced()).result.current.localCopy).toEqual(browser)
+  })
+
+  it('does not prompt for an offline copy already imported by an earlier sync', async () => {
+    await saveUserSettings(email, browser)
+    await queuePendingSettings(email, browser)
+    loadRemote.mockResolvedValue({ settings: { doc: browser, version: 1 }, choices: [] })
+    const { result } = await synced()
+    expect(result.current.localCopy).toBeNull()
+    expect(saveRemoteSettings).not.toHaveBeenCalled()
+    expect(await loadPending(email)).toEqual({ settings: null, choices: [] })
+  })
+
+  it('normalizes a legacy null base version to zero when comparing offline saves', async () => {
+    await saveUserSettings(email, browser)
+    const hash = await sha256Hex(email)
+    localStorage.setItem('vocalCalc:settingsPending:' + hash, JSON.stringify({ settings: { doc: browser, baseVersion: null } }))
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 0 }, choices: [] })
+    const { result } = await synced()
+    expect(saveRemoteSettings).toHaveBeenCalledWith(token, email, browser, 0, expect.any(AbortSignal))
+    expect(result.current.settings).toEqual(browser)
+    expect(result.current.localCopy).toBeNull()
+  })
+
+  it('keeps the outbox and first-sync status when a sync is abandoned before storing its conflict', async () => {
+    await saveUserSettings(email, browser)
+    await queuePendingSettings(email, browser)
+    await saveChoice(email, { kind: 'amount', month: '2026-11', key: 'Dana', value: 200 }, null)
+    const hash = await sha256Hex(email)
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 2 }, choices: [] })
+    let finish
+    mergeRemoteChoices.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const hook = renderHook(() => useUserSettings(email, token))
+    await waitFor(() => expect(mergeRemoteChoices).toHaveBeenCalled())
+    hook.unmount()
+    await act(async () => { finish({ choices: [] }) })
+    expect(clearPending).not.toHaveBeenCalled()
+    expect((await loadPending(email)).settings.doc).toEqual(browser)
+    expect(localStorage.getItem('vocalCalc:settingsImported:' + hash)).toBeNull()
+    expect(await loadUserSettings(email)).toEqual(browser)
+  })
+
+  it.each([false, true])('backs up a conflict before cleanup even when cleanup outlasts the sync timeout (outbox: %s)', async queued => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await saveUserSettings(email, browser)
+    if (queued) await queuePendingSettings(email, browser)
+    const hash = await sha256Hex(email)
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 2 }, choices: [] })
+    const original = (await vi.importActual('../../src/lib/payments.js')).clearPending
+    let finish
+    clearPending.mockImplementationOnce(async (...args) => {
+      expect(JSON.parse(localStorage.getItem('vocalCalc:settingsBackup:' + hash))).toEqual(browser)
+      await new Promise(resolve => { finish = resolve })
+      return original(...args)
+    })
+    const hook = renderHook(() => useUserSettings(email, token))
+    await waitFor(() => expect(clearPending).toHaveBeenCalled())
+    await act(async () => { await vi.advanceTimersByTimeAsync(SYNC_TIMEOUT_MS + 10) })
+    expect(hook.result.current.isReady).toBe(true)
+    await act(async () => { finish(); await vi.advanceTimersByTimeAsync(10) })
+    expect(hook.result.current.settings).toEqual(browser)
+    hook.unmount()
+    vi.useRealTimers()
+    const reloaded = await synced()
+    expect(reloaded.result.current.settings).toEqual(savedDoc)
+    expect(reloaded.result.current.localCopy).toEqual(browser)
+  })
+
+  it('keeps the browser copy and outbox when its conflict backup cannot be stored', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await saveUserSettings(email, browser)
+    await queuePendingSettings(email, browser)
+    const hash = await sha256Hex(email)
+    const original = Storage.prototype.setItem
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (key, value) {
+      if (key.startsWith('vocalCalc:settingsBackup:')) throw new Error('quota exceeded')
+      return original.call(this, key, value)
+    })
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 2 }, choices: [] })
+    const { result } = await synced()
+    expect(result.current.settings).toEqual(browser)
+    expect(clearPending).not.toHaveBeenCalled()
+    expect((await loadPending(email)).settings.doc).toEqual(browser)
+    expect(localStorage.getItem('vocalCalc:settingsImported:' + hash)).toBeNull()
+    expect(await loadUserSettings(email)).toEqual(browser)
+    write.mockRestore()
+  })
+
+  // Value: protects=a new device shows the account's saved settings and per-month choices, not an empty browser; fails_when=the hook keeps the browser copy or never exposes the saved choices; why_new=settings now live in the database; seam=settingsClient
+  it('shows the saved copy and choices, and caches them in this browser', async () => {
+    const choices = [{ month: '2026-11', kind: 'amount', key: 'Dana', value: 300 }]
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 4 }, choices })
+    const { result } = await synced()
+    expect(result.current.settings.default_message).toBe('saved on the server')
+    expect(result.current.choices).toEqual(choices)
+    expect((await loadUserSettings(email)).default_message).toBe('saved on the server')
+    expect(importLocal).not.toHaveBeenCalled()
+  })
+
+  // Value: protects=the first sign-in after the upgrade moves this browser's setup to the account instead of starting empty; fails_when=an empty account is left empty or the per-month choices are left behind; why_new=one-time migration; seam=settingsClient
+  it('uploads this browser to an empty account, choices included', async () => {
+    await saveUserSettings(email, browser)
+    await saveAmountOverride(email, '2026-11', 'Dana', 321)
+    loadRemote.mockResolvedValue({ settings: null, choices: [] })
+    importLocal.mockImplementation(async (_t, _o, settings, choices) => ({ imported: true, settings: { doc: settings, version: 1 }, choices }))
+    const { result } = await synced()
+    expect(importLocal).toHaveBeenCalledWith(token, email, expect.objectContaining({ default_message: 'from this browser' }), [{ month: '2026-11', kind: 'amount', key: 'Dana', value: 321 }], expect.any(AbortSignal))
+    expect(result.current.settings.default_message).toBe('from this browser')
+    expect(result.current.choices).toEqual([{ month: '2026-11', kind: 'amount', key: 'Dana', value: 321 }])
+  })
+
+  // Value: protects=when this browser and the account disagree, neither copy is lost and the teacher chooses; fails_when=the browser copy silently overwrites the account or is discarded; why_new=one-time migration; seam=settingsClient
+  it('keeps a differing browser copy for the teacher to choose, and saves it on request', async () => {
+    await saveUserSettings(email, browser)
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 2 }, choices: [] })
+    const { result } = await synced()
+    expect(result.current.settings.default_message).toBe('saved on the server')
+    expect(result.current.localCopy.default_message).toBe('from this browser')
+    expect(saveRemoteSettings).not.toHaveBeenCalled()
+
+    await act(() => result.current.applyLocalCopy())
+    expect(saveRemoteSettings).toHaveBeenCalledWith(token, email, expect.objectContaining({ default_message: 'from this browser' }), 2)
+    expect(result.current.settings.default_message).toBe('from this browser')
+    expect(result.current.localCopy).toBeNull()
+  })
+
+  // Value: protects=an outdated tab or device can't overwrite newer settings, and saving again after the warning works; fails_when=a 409 is swallowed, the version isn't sent, or the newer copy isn't loaded; why_new=optimistic concurrency on settings; seam=settingsClient
+  it('refuses an outdated save with a clear message, then saves against the newer copy', async () => {
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 3 }, choices: [] })
+    const { result } = await synced()
+    const newer = { ...savedDoc, default_message: 'changed on the phone' }
+    saveRemoteSettings.mockRejectedValueOnce(Object.assign(new Error('Settings were changed on another device.'), { status: 409, body: { current: { doc: newer, version: 5 } } }))
+
+    let error
+    await act(async () => { error = await result.current.saveSettings({ ...savedDoc, default_prices: { a: 1 } }).catch(e => e) })
+    expect(error.message).toBe(STALE_SAVE_MESSAGE)
+    expect(result.current.settings.default_message).toBe('changed on the phone')
+
+    await act(() => result.current.saveSettings({ ...result.current.settings, default_prices: { a: 1 } }))
+    expect(saveRemoteSettings).toHaveBeenLastCalledWith(token, email, expect.objectContaining({ default_message: 'changed on the phone' }), 5)
+  })
+
+  // Value: protects=the app keeps working from this browser when the server can't be reached (offline, or a local Vite run without the API); fails_when=a failed sync blocks the app or saves go nowhere; why_new=settings now depend on the server; seam=settingsClient
+  it('works from this browser when the server is unreachable', async () => {
+    await saveUserSettings(email, browser)
+    loadRemote.mockRejectedValue(new Error('offline'))
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { result } = await synced()
+    expect(result.current.settings.default_message).toBe('from this browser')
+    expect(result.current.choices).toBeNull()
+    await act(() => result.current.saveSettings({ ...browser, default_message: 'saved offline' }))
+    expect(saveRemoteSettings).not.toHaveBeenCalled()
+    expect((await loadUserSettings(email)).default_message).toBe('saved offline')
+  })
+
+  // Value: protects=a second browser's per-month choices survive its first sync instead of being replaced by the account's; fails_when=the browser's choices are never sent or are sent as overwrites; why_new=review finding #1; seam=settingsClient
+  it("fills the account's gaps with a second browser's choices on its first sync", async () => {
+    await saveAmountOverride(email, '2026-11', 'Noa', 150)
+    const saved = [{ month: '2026-11', kind: 'amount', key: 'Dana', value: 300 }]
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 2 }, choices: saved })
+    mergeRemoteChoices.mockImplementation(async (_t, _o, choices) => ({ skipped: 0, choices: [...saved, ...choices] }))
+    const { result } = await synced()
+    expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, [{ month: '2026-11', kind: 'amount', key: 'Noa', value: 150 }], false, expect.any(AbortSignal))
+    expect(result.current.choices).toHaveLength(2)
+
+    // Later syncs don't resend this browser's cache.
+    mergeRemoteChoices.mockClear()
+    await synced()
+    expect(mergeRemoteChoices).not.toHaveBeenCalled()
+  })
+
+  // Value: protects=edits made while the server was unreachable reach the account on the next sync; fails_when=the next sync overwrites them with the server copy; why_new=review finding #2; seam=settingsClient
+  it('sends offline edits on the next sync', async () => {
+    loadRemote.mockResolvedValueOnce({ settings: { doc: savedDoc, version: 3 }, choices: [] })
+    const first = await synced()
+    first.unmount()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    loadRemote.mockRejectedValueOnce(new Error('offline'))
+    const offline = await synced()
+    await act(() => offline.result.current.saveSettings({ ...savedDoc, default_message: 'edited offline' }))
+    await saveChoice(email, { kind: 'amount', month: '2026-11', key: 'Dana', value: 280 }, null)
+    offline.unmount()
+
+    loadRemote.mockResolvedValueOnce({ settings: { doc: savedDoc, version: 3 }, choices: [] })
+    const { result } = await synced()
+    expect(mergeRemoteChoices).toHaveBeenCalledWith(token, email, [{ month: '2026-11', kind: 'amount', key: 'Dana', value: 280 }], true, expect.any(AbortSignal))
+    expect(saveRemoteSettings).toHaveBeenCalledWith(token, email, expect.objectContaining({ default_message: 'edited offline' }), 3, expect.any(AbortSignal))
+    expect(result.current.settings.default_message).toBe('edited offline')
+    expect(result.current.localCopy).toBeNull()
+    expect(await loadPending(email)).toEqual({ settings: null, choices: [] })
+  })
+
+  // Value: protects=an offline edit made on an outdated copy is offered to the teacher, and the offer survives a reload until she chooses; fails_when=the edit overwrites newer settings, is dropped, or the prompt disappears on reload; why_new=review findings #2 and #4; seam=settingsClient
+  it('offers an outdated offline edit for the teacher to choose, across reloads', async () => {
+    loadRemote.mockResolvedValueOnce({ settings: { doc: savedDoc, version: 3 }, choices: [] })
+    ;(await synced()).unmount()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    loadRemote.mockRejectedValueOnce(new Error('offline'))
+    const offline = await synced()
+    await act(() => offline.result.current.saveSettings({ ...savedDoc, default_message: 'edited offline' }))
+    offline.unmount()
+
+    const newer = { ...savedDoc, default_message: 'changed on the phone' }
+    loadRemote.mockResolvedValue({ settings: { doc: newer, version: 4 }, choices: [] })
+    const second = await synced()
+    expect(saveRemoteSettings).not.toHaveBeenCalled()
+    expect(second.result.current.settings.default_message).toBe('changed on the phone')
+    expect(second.result.current.localCopy.default_message).toBe('edited offline')
+    second.unmount()
+
+    const { result } = await synced()
+    expect(result.current.localCopy.default_message).toBe('edited offline')
+    await act(() => result.current.keepSavedCopy())
+    expect(result.current.localCopy).toBeNull()
+    expect((await synced()).result.current.localCopy).toBeNull()
+  })
+
+  // Value: protects=two quick saves from one tab both land, the second building on the first; fails_when=both are sent at the same version and the second is refused as "another device"; why_new=review finding #5; seam=settingsClient
+  it('sends overlapping saves one after another, each on the latest copy', async () => {
+    loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 1 }, choices: [] })
+    const { result } = await synced()
+    await act(() => Promise.all([
+      result.current.saveSettings(latest => ({ ...latest, customer_details: { ...latest.customer_details, Dana: { phone: '1' } } })),
+      result.current.saveSettings(latest => ({ ...latest, custom_prices: { ...latest.custom_prices, Gil: { 60: 1, 45: 1, 30: 1 } } })),
+    ]))
+    expect(saveRemoteSettings.mock.calls.map(call => call[3])).toEqual([1, 2])
+    expect(result.current.settings.customer_details.Dana).toEqual({ phone: '1' })
+    expect(result.current.settings.custom_prices.Gil).toEqual({ 60: 1, 45: 1, 30: 1 })
+  })
+
+  // Value: protects=a hung server or token refresh can't keep the app on the loading screen; fails_when=isReady waits forever; why_new=review finding #6; seam=settingsClient
+  it('gives up on a sync that hangs and works from this browser', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await saveUserSettings(email, browser)
+    loadRemote.mockReturnValue(new Promise(() => {}))
+    const hook = renderHook(() => useUserSettings(email, token))
+    await waitFor(() => expect(loadRemote).toHaveBeenCalled())
+    expect(hook.result.current.isReady).toBe(false)
+    await act(async () => { await vi.advanceTimersByTimeAsync(SYNC_TIMEOUT_MS + 10) })
+    expect(hook.result.current.isReady).toBe(true)
+    expect(hook.result.current.settings.default_message).toBe('from this browser')
+    expect(hook.result.current.choices).toBeNull()
+  })
+
+  // Value: protects=a sync the server refuses is shown to the teacher instead of looking like being offline; fails_when=a 400 is only logged; why_new=review finding #3; seam=settingsClient
+  it('shows a sync the server refuses', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    loadRemote.mockRejectedValue(Object.assign(new Error('Invalid settings.'), { status: 400 }))
+    const { result } = await synced()
+    expect(result.current.syncNotice).toMatch(/Invalid settings\./)
+    expect(result.current.choices).toBeNull()
+  })
+
+  // Value: protects=entries the server left out of an import are reported, not silently lost; fails_when=skipped is ignored; why_new=review finding #3; seam=settingsClient
+  it('reports old entries the server left out', async () => {
+    await saveUserSettings(email, browser)
+    loadRemote.mockResolvedValue({ settings: null, choices: [] })
+    importLocal.mockImplementation(async (_t, _o, settings) => ({ imported: true, skipped: 2, settings: { doc: settings, version: 1 }, choices: [] }))
+    const { result } = await synced()
+    expect(result.current.syncNotice).toMatch(/^2 old entries/)
+  })
+})

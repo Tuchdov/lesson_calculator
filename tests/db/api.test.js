@@ -12,12 +12,44 @@ import billing from '../../api/billing.js'
 import notify from '../../api/grow-notify.js'
 import resultCallback from '../../api/payment-link-result.js'
 import jobs from '../../api/payment-jobs.js'
+import { endpoint, storageRuntime, runtime } from '../../server/billingRuntime.js'
 
 async function invoke(handler, { method = 'POST', body, headers = {}, query = {} } = {}) {
   const res = { headers: {}, setHeader(name, value) { this.headers[name] = value }, status(status) { this.statusCode = status; return this }, json(value) { this.body = value; return this } }
   await handler({ method, body, headers, query }, res)
   return res
 }
+
+test('endpoint preserves retryability on plain errors without exposing internal messages', async () => {
+  for (const retryable of [true, false, undefined]) {
+    const response = await invoke(endpoint(['POST'], async () => { throw Object.assign(new Error('private details'), { retryable }) }))
+    assert.equal(response.statusCode, 500)
+    assert.equal(response.body.retryable, !!retryable)
+    assert.equal(response.body.error.includes('private details'), false)
+  }
+})
+
+test('billing and settings accept newer schemas and refuse missing required migrations', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lesson-schema-'))
+  const url = `file:${join(directory, 'settings.db')}`
+  const db = createDatabase({ url })
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
+  const names = ['TURSO_DATABASE_URL', 'GROW_ENVIRONMENT', 'GROW_MERCHANT_ID']
+  const previous = names.map(name => process.env[name])
+  t.after(() => names.forEach((name, i) => { if (previous[i] === undefined) delete process.env[name]; else process.env[name] = previous[i] }))
+  process.env.TURSO_DATABASE_URL = url
+  process.env.GROW_ENVIRONMENT = 'sandbox'
+  process.env.GROW_MERCHANT_ID = 'schema-test'
+  await assert.rejects(storageRuntime(), err => err.status === 503)
+  await migrate(db, await readMigrations())
+  await db.execute("UPDATE billing_control SET environment='sandbox',merchant='schema-test'")
+  await db.execute("INSERT INTO schema_migrations(version,checksum) VALUES(5,'future-addition')")
+  assert.ok((await storageRuntime()).settings)
+  assert.ok((await runtime()).repository)
+  await db.execute('DELETE FROM schema_migrations WHERE version>=4')
+  await assert.rejects(storageRuntime(), err => err.status === 503)
+  await assert.rejects(runtime(), err => err.status === 503)
+})
 
 test('real API adapters authenticate batches once, persist results, and protect integration endpoints', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'lesson-api-'))
@@ -91,4 +123,31 @@ test('real API adapters authenticate batches once, persist results, and protect 
   assert.equal(JSON.stringify(visible.body).includes('process-token'), false)
   process.env.GROW_ENVIRONMENT = 'production'
   assert.equal((await invoke(billing, { method: 'GET', headers, query: { month: '2026-08' } })).statusCode, 503)
+})
+
+test('settings endpoint needs a Google sign-in for the same account, but not live billing', async t => {
+  const { default: settings } = await import('../../api/settings.js')
+  const directory = await mkdtemp(join(tmpdir(), 'lesson-settings-api-'))
+  const url = `file:${join(directory, 'settings.db')}`
+  const db = createDatabase({ url })
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
+  await migrate(db, await readMigrations())
+  // Billing is left unbound (no GROW_* values): settings must still work.
+  const environment = { TURSO_DATABASE_URL: url, ALLOWED_EMAIL: 'teacher@example.com', VITE_GOOGLE_CLIENT_ID: 'client-123', GROW_ENVIRONMENT: undefined, GROW_MERCHANT_ID: undefined }
+  const previous = {}
+  for (const [name, value] of Object.entries(environment)) { previous[name] = process.env[name]; if (value === undefined) delete process.env[name]; else process.env[name] = value }
+  t.after(() => { for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value } })
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ email: 'teacher@example.com', aud: 'client-123', expires_in: 3600 }) }))
+  const headers = { authorization: 'Bearer test-token', 'x-billing-owner': 'teacher@example.com' }
+
+  assert.equal((await invoke(settings, { method: 'GET' })).statusCode, 401)
+  assert.equal((await invoke(settings, { method: 'GET', headers: { ...headers, 'x-billing-owner': 'other@example.com' } })).statusCode, 409)
+  const saved = await invoke(settings, { headers, body: { action: 'saveSettings', doc: { default_message: 'שלום' }, baseVersion: 0 } })
+  assert.equal(saved.statusCode, 200)
+  const stale = await invoke(settings, { headers, body: { action: 'saveSettings', doc: { default_message: 'old' }, baseVersion: 0 } })
+  assert.equal(stale.statusCode, 409)
+  assert.deepEqual(stale.body.current, { doc: { default_message: 'שלום' }, version: 1 })
+  const read = await invoke(settings, { method: 'GET', headers })
+  assert.deepEqual(read.body, { settings: { doc: { default_message: 'שלום' }, version: 1 }, choices: [] })
+  assert.equal((await invoke(settings, { headers, body: { action: 'dropTables' } })).statusCode, 400)
 })

@@ -35,6 +35,23 @@ live payment calls. `npm run test:db` exercises the ledger against temporary fil
 It includes failure injection, callback-before-result, duplicate transactions,
 late completion, held credit, refunds, and a real snapshot-restore test.
 
+## Teacher settings
+
+Migration 004 also stores the teacher's settings (prices, contact details,
+messages, invoice text, preview photo, keywords, merges) and per-month choices
+(adjusted amounts, lesson-count edits, granted discounts, review answers,
+removed students) through `/api/settings`. This needs only the database and the
+Google sign-in: it works in any `BILLING_MODE` and before Grow/Make are set up.
+
+The first sign-in after upgrading uploads that browser's settings to an empty
+account. If the account already has different settings, the saved ones are used
+and Settings offers "Use this browser's settings"; the browser copy is kept
+under `vocalCalc:settingsBackup:<hash>`. Saves carry a version, so an outdated
+tab or device is refused instead of overwriting newer changes. When
+`/api/settings` can't be reached (offline, or `npm run dev` without the API),
+the app works from the browser's copy as before. Settings → Export my settings
+downloads everything as JSON.
+
 ## Environment variables
 
 | Name | Purpose |
@@ -165,7 +182,7 @@ That redelivery replaces the anonymous replay payload without duplicating the
 receipt. Each forwarding credential authenticates only that hop; confirmation
 still requires checking Grow.
 
-Existing deployments must run `npm run db:migrate` for migrations 002 and 003
+Existing deployments must run `npm run db:migrate` for migrations 002–004
 before deploying this version (003 stores each link's preview title, photo and
 payment-details fingerprint). With `PAY_LINK_SECRET` set, links are sent as the
 signed `/api/pay` page so WhatsApp's preview shows the invoice text; the ledger
