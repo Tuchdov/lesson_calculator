@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects } from '@std/assert'
-import { createPaymentLink, ServiceError } from '../src/api/paymentLinkService.js'
+import { createPaymentLink, ServiceError, wrapAlternativeLink } from '../src/api/paymentLinkService.js'
 import { readPaymentLink } from '../src/lib/payRedirect.js'
 
 const ALLOWED_EMAIL = 'teacher@example.com'
@@ -27,7 +27,7 @@ function tokeninfoOk(overrides = {}) {
     json: async () => ({
       email: ALLOWED_EMAIL,
       aud: CLIENT_ID,
-      expires_in: '3599',
+      email_verified: 'true', expires_in: '3599',
       ...overrides,
     }),
   }
@@ -390,33 +390,31 @@ Deno.test('createPaymentLink: without lessonStudent, student_name falls back to 
 
 // ── WhatsApp preview link ────────────────────────────────────────────────
 
-Deno.test('createPaymentLink: wraps an entered Grow link with the invoice title and photo without calling Make', async () => {
+// Value: protects=an entered Grow link is wrapped with the same invoice title and photo as a prepared one, without calling Make; fails_when=the title ignores the invoice text or Make is called; why_new=alternative links; seam=none
+Deno.test('wrapAlternativeLink: wraps an entered Grow link with the invoice title and photo', async () => {
   const image = 'https://abc123xyz.public.blob.vercel-storage.com/preview/photo.jpg'
-  let calls = 0
-  const fetchImpl = async () => {
-    calls++
-    if (calls > 1) throw new Error('Make must not be called')
-    return tokeninfoOk()
-  }
-  const { link } = await createPaymentLink(baseArgs({
-    fetchImpl, webhookUrl: undefined, alternativeLink: 'https://pay.grow.link/alternative~123',
-    lessonStudent: 'ענבר', numberOfLessons: 4, invoiceDescription: 'ייעוץ - {student} - {month} - {lessons}',
-    previewImage: image, linkSecret: 'secret', baseUrl: 'https://calc.example.com',
-  }))
+  const { link } = await wrapAlternativeLink({
+    studentName: 'רחל כהן', phone: '050-1234567', month: '2026-08', alternativeLink: 'https://pay.grow.link/alternative~123',
+    lessonStudent: 'ענבר', numberOfLessons: 4, invoiceDescription: 'ייעוץ - {student} - {month} - {lessons}', previewImage: image,
+  }, { linkSecret: 'secret', baseUrl: 'https://calc.example.com' })
   assertEquals(new URL(link).pathname, '/api/pay')
   assertEquals(await readPaymentLink(Object.fromEntries(new URL(link).searchParams), 'secret'), {
     growUrl: 'https://pay.grow.link/alternative~123', title: 'ייעוץ - ענבר - אוגוסט - 4', image,
   })
-  assertEquals(calls, 1)
 })
 
-Deno.test('createPaymentLink: rejects invalid alternative links and missing signing configuration', async () => {
-  for (const alternativeLink of ['https://example.com/x', 'https://pay.grow.link/id?x=1']) {
-    const err = await assertRejects(() => createPaymentLink(baseArgs({ fetchImpl: queueFetch([tokeninfoOk()]), alternativeLink, linkSecret: 'secret', baseUrl: 'https://calc.example.com' })), ServiceError)
+// Value: protects=only Grow payment links are wrapped, with valid invoice details and signing configured; fails_when=any URL can be signed into our /api/pay page; why_new=alternative links; seam=none
+Deno.test('wrapAlternativeLink: rejects invalid links, invalid details and missing signing configuration', async () => {
+  const fields = { studentName: 'רחל כהן', phone: '050-1234567', month: '2026-08' }
+  const options = { linkSecret: 'secret', baseUrl: 'https://calc.example.com' }
+  for (const alternativeLink of ['https://example.com/x', 'https://pay.grow.link/id?x=1', undefined]) {
+    const err = await assertRejects(() => wrapAlternativeLink({ ...fields, alternativeLink }, options), ServiceError)
     assertEquals(err.status, 400)
   }
-  const err = await assertRejects(() => createPaymentLink(baseArgs({ fetchImpl: queueFetch([tokeninfoOk()]), alternativeLink: 'https://pay.grow.link/id' })), ServiceError)
-  assertEquals(err.status, 500)
+  const invalidPhone = await assertRejects(() => wrapAlternativeLink({ ...fields, phone: '123', alternativeLink: 'https://pay.grow.link/id' }, options), ServiceError)
+  assertEquals(invalidPhone.status, 400)
+  const unconfigured = await assertRejects(() => wrapAlternativeLink({ ...fields, alternativeLink: 'https://pay.grow.link/id' }, {}), ServiceError)
+  assertEquals(unconfigured.status, 503)
 })
 
 // Value: protects=the student gets our /api/pay link whose title is the invoice text; fails_when=the raw Grow link is returned or the title isn't the custom invoice text; why_new=new feature; seam=none

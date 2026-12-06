@@ -1,9 +1,12 @@
 import { useState } from 'react'
 import { validateIsraeliPhone, buildPaymentMessage, buildWhatsAppUrl } from '../lib/whatsapp.js'
-import { hasFullName, invoiceRecord, invoiceRecordNames, invoiceTemplateFor, isEntryUsable, isValidAmount, linkInputs } from '../lib/payments.js'
-import { requestPaymentLink } from '../lib/paymentLinkClient.js'
+import { hasFullName, invoiceRecord, invoiceRecordNames, isValidAmount, usableBillingLink } from '../lib/payments.js'
+import { BillingActions } from './BillingActions.jsx'
+import { formatMoney, paymentStatus } from '../lib/billing.js'
+import { COPY } from '../lib/copy.js'
+import { StatusChip } from './StatusChip.jsx'
 import { TYPE_LABEL } from '../lib/priceConstants.js'
-import { resolveRowPrices, effectiveStudentType, computeRowAmount, detailsFor, billedLessonCount, reviewKey, reviewResolution, storedReviewResolution, storedReviewNames, reviewItemAmount, baseLessonPrice, proRataPrice, defaultReviewMode, payerName, lessonStudentName } from '../lib/rowPricing.js'
+import { resolveRowPrices, effectiveStudentType, computeRowAmount, detailsFor, billedLessonCount, reviewResolution, storedReviewResolution, storedReviewNames, reviewItemAmount, baseLessonPrice, proRataPrice, defaultReviewMode, payerName } from '../lib/rowPricing.js'
 import styles from './EditableTable.module.css'
 
 const DURATION_COLS = ['60', '45', '30']
@@ -14,10 +17,10 @@ const CONFLICT_HINT = 'These saved spellings disagree, so this is probably two s
 
 /**
  * The invoice table, grouped by student type, with one editable StudentRow each.
- * @param {object} props Rows plus pricing, override and payment-link state and callbacks.
+ * @param {object} props Rows plus pricing, override and billing state and callbacks.
  * @returns {import('react').ReactNode} The grouped table.
  */
-export function EditableTable({ rows, config, customPrices, onCustomPriceChange, customerDetails, onCustomerDetailChange, month, defaultMessage, defaultInvoiceDescription, previewImage, amountOverrides, onAmountOverrideChange, lessonOverrides, onLessonOverrideChange, tierOverrides, onTierOverrideChange, paymentLinks, onPaymentLinkChange, getAccessToken, prepareStatus, onRowStatusChange, sendBlocked, reviewResolutions, onReviewResolutionChange, onRemoveRow, onMergeStudents, onUnmergeStudent }) {
+export function EditableTable({ rows, config, customPrices, onCustomPriceChange, customerDetails, onCustomerDetailChange, month, defaultMessage, amountOverrides, onAmountOverrideChange, lessonOverrides, onLessonOverrideChange, tierOverrides, onTierOverrideChange, billing, prepareStatus, onRowStatusChange, sendBlocked, reviewResolutions, onReviewResolutionChange, onRemoveRow, onMergeStudents, onUnmergeStudent }) {
   const grouped = groupByType(rows)
   const studentNames = (rows ?? []).map(r => r.student).sort((a, b) => a.localeCompare(b, 'he'))
   const [expandedRow, setExpandedRow] = useState(null)
@@ -32,7 +35,8 @@ export function EditableTable({ rows, config, customPrices, onCustomPriceChange,
             <th className={styles.center}>60 min</th>
             <th className={styles.center}>45 min</th>
             <th className={styles.center}>30 min</th>
-            <th className={styles.center}>Amount Due (₪)</th>
+            <th className={styles.center}>Current charge (₪)</th>
+            <th className={styles.center}>{COPY.billing.stillOwed} (₪)</th>
             <th className={styles.center}>WhatsApp</th>
           </tr>
         </thead>
@@ -53,8 +57,6 @@ export function EditableTable({ rows, config, customPrices, onCustomPriceChange,
                   onCustomerDetailChange={onCustomerDetailChange}
                   month={month}
                   defaultMessage={defaultMessage}
-                  defaultInvoiceDescription={defaultInvoiceDescription}
-                  previewImage={previewImage}
                   expandedRow={expandedRow}
                   setExpandedRow={setExpandedRow}
                   amountOverride={invoiceRecord(amountOverrides, month, row)}
@@ -65,9 +67,7 @@ export function EditableTable({ rows, config, customPrices, onCustomPriceChange,
                   onTierOverrideChange={onTierOverrideChange}
                   lessonOverrideNames={invoiceRecordNames(lessonOverrides, month, row)}
                   onLessonOverrideChange={onLessonOverrideChange}
-                  linkEntry={invoiceRecord(paymentLinks, month, row)}
-                  onPaymentLinkChange={onPaymentLinkChange}
-                  getAccessToken={getAccessToken}
+                  billing={billing}
                   batchState={prepareStatus?.[row.student]}
                   onRowStatusChange={onRowStatusChange}
                   sendBlocked={sendBlocked}
@@ -95,7 +95,7 @@ export function EditableTable({ rows, config, customPrices, onCustomPriceChange,
 function GroupHeader({ type }) {
   return (
     <tr className={`${styles.groupRow} ${type === 'regular' ? styles.groupRegular : styles.groupNonRegular}`}>
-      <td colSpan={7}>
+      <td colSpan={8}>
         <span className={`${styles.chip} ${TYPE_CHIP[type]}`}>{TYPE_LABEL[type]}</span>
       </td>
     </tr>
@@ -108,7 +108,7 @@ function GroupHeader({ type }) {
  * @param {object} props Student data, pricing, payment state, and callbacks.
  * @returns {import('react').ReactNode} The invoice row and optional details rows.
  */
-function StudentRow({ row, config, customPrices, onCustomPriceChange, details, onCustomerDetailChange, month, defaultMessage, defaultInvoiceDescription, previewImage, expandedRow, setExpandedRow, amountOverride, amountOverrideNames, onAmountOverrideChange, lessonOverrideNames, onLessonOverrideChange, studentType, tierOverrideNames, onTierOverrideChange, linkEntry, onPaymentLinkChange, getAccessToken, batchState, onRowStatusChange, sendBlocked, reviewResolutions, onReviewResolutionChange, onRemove, mergeTargets, onMerge, onUnmerge }) {
+function StudentRow({ row, config, customPrices, onCustomPriceChange, details, onCustomerDetailChange, month, defaultMessage, expandedRow, setExpandedRow, amountOverride, amountOverrideNames, onAmountOverrideChange, lessonOverrideNames, onLessonOverrideChange, studentType, tierOverrideNames, onTierOverrideChange, billing, batchState, onRowStatusChange, sendBlocked, reviewResolutions, onReviewResolutionChange, onRemove, mergeTargets, onMerge, onUnmerge }) {
   const { phone, full_name: fullName } = details
   const custom = customPrices?.[row.student]
   // A full-price student can be given the discounted price for this month.
@@ -137,6 +137,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   const [alternativeLinkDraft, setAlternativeLinkDraft] = useState('')
   const [alternativeLinkError, setAlternativeLinkError] = useState('')
   const [alternativeLinkSaving, setAlternativeLinkSaving] = useState(false)
+  // The wrapped link, kept only until the page reloads (it isn't in Billing).
+  const [alternativeLinkReady, setAlternativeLinkReady] = useState(null)
 
   if (previousCustom !== custom) {
     setPreviousCustom(custom)
@@ -145,30 +147,39 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   }
 
   const { amount: computedAmount, extra: reviewExtra, unresolved: reviewUnresolved } = computeRowAmount(row, prices, reviewResolutions, month)
-  const roundedAmount = amountOverride ?? computedAmount
+  // A row with only a saved balance (no lessons this month) shows its saved charge.
+  const roundedAmount = row.billing_only ? (row.billingStudent?.currentAgorot ?? 0) / 100 : amountOverride ?? computedAmount
   const lessonCount = billedLessonCount(row, reviewResolutions, month)
   // An amount override is the teacher's final number, so it settles review.
-  const needsReview = amountOverride == null && reviewUnresolved > 0
+  const needsReview = !row.billing_only && amountOverride == null && reviewUnresolved > 0
   const hasReviewItems = row.review_items?.length > 0
 
   // The payer (a child's parent) is who the payment page, invoice and WhatsApp
   // greeting address; the product line names the student.
   const effectiveName = payerName(details, row)
-  const lessonStudent = lessonStudentName(row)
   const nameOk = hasFullName(effectiveName)
   const needsDetails = !phone || !nameOk
-  const invoiceDescription = invoiceTemplateFor(details, defaultInvoiceDescription)
-  const inputs = linkInputs({ payerName: effectiveName, phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription, numberOfLessons: lessonCount })
-  const linkUsable = isEntryUsable(linkEntry, roundedAmount, inputs)
+  // What the ledger would send Grow for this row now (CalculatorPage rowLink).
+  const link = billing?.rowLink?.(row, details)
+  const student = row.billingStudent
+  const request = student?.request
+  const linkUsable = !!usableBillingLink(request, link?.inputs)
+  // An existing link that can't be sent must be closed in Grow (Manage
+  // payments) before another is prepared; the ledger allows one at a time.
+  const linkNeedsClosing = !!request && !linkUsable
+  const saved = !!student && (student.currentVersion !== null ? student.currentAgorot === Math.round(roundedAmount * 100) : row.billing_only)
+  const collectionReady = saved && billing?.data?.mode === 'live' && !billing.data.recovery && !billing.loading && !billing.error && !billing.collectionBlocked && !billing.aliasesConflict && !student.hold && !student.pending.length && student.remainingAgorot > 0
   // Mint progress lives in App (prepareStatus), so it survives page switches.
-  const busy = batchState === 'loading' || alternativeLinkSaving
+  const busy = batchState === 'loading' || !!billing?.loading || alternativeLinkSaving
   const errorMessage = batchState?.error || null
   // Saved spellings that contradict each other are probably two students.
   const nameConflict = row.name_conflicts?.length > 0
   // A stale table (sendBlocked) still names the students it was calculated
   // with, so an edit here would save under a spelling that may have been
-  // removed or remapped since. Edits wait for Calculate, like sending.
-  const editLocked = !!sendBlocked
+  // removed or remapped since. Edits wait for Calculate, like sending. A row
+  // with only a saved balance has nothing to edit.
+  const editLocked = !!sendBlocked || !!row.billing_only
+  const sendHint = sendBlocked ? STALE_HINT : !collectionReady ? 'Save this month and resolve any payment review before preparing links.' : undefined
 
   const handleStartAmountEdit = () => {
     if (editLocked) return
@@ -181,6 +192,10 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     const v = parseFloat(amountDraft)
     if (isNaN(v)) {
       setEditingAmount(false)
+      return
+    }
+    if (v < 0) {
+      setAmountSaveError('Enter 0 or more')
       return
     }
     try {
@@ -277,8 +292,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     for (const d of DURATION_COLS) {
       const raw = (countDraft[d] ?? '').trim()
       const v = raw === '' ? 0 : Number(raw)
-      if (!Number.isInteger(v) || v < 0) {
-        setCountSaveError('Enter whole numbers (0 or more)')
+      if (!Number.isInteger(v) || v < 0 || v > 1000) {
+        setCountSaveError('Enter whole numbers from 0 to 1000')
         return
       }
       counts[d] = v
@@ -311,8 +326,11 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     }
   }
 
-  const handleSave = () => {
-    if (editLocked) return
+  const [savingPrice, setSavingPrice] = useState(false)
+  const [priceError, setPriceError] = useState(null)
+
+  const handleSave = async () => {
+    if (editLocked || savingPrice) return
     const parsed = {}
     for (const d of DURATION_COLS) {
       const v = parseFloat(draft?.[d])
@@ -329,8 +347,16 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     // A rate saved under other spellings of this student moves with it, so the
     // spellings don't end up with two different prices (a name conflict).
     const priced = row.name_conflicts?.length ? [] : (row.aliases ?? []).filter(a => customPrices?.[a])
-    onCustomPriceChange?.([row.student, ...priced], update)
-    setEditing(false)
+    setPriceError(null)
+    setSavingPrice(true)
+    try {
+      await onCustomPriceChange?.([row.student, ...priced], update)
+      setEditing(false)
+    } catch (error) {
+      setPriceError(error.message)
+    } finally {
+      setSavingPrice(false)
+    }
   }
 
   const isExpanded = expandedRow === row.student
@@ -339,7 +365,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   const toggleReview = () => setExpandedRow(reviewOpen ? null : `review:${row.student}`)
   const mergeOpen = expandedRow === `merge:${row.student}`
   const mergedNames = row.merged_names ?? []
-  const canMerge = !!onMerge && (mergeTargets?.length > 0 || mergedNames.length > 0)
+  const canMerge = !!onMerge && !row.billing_only && (mergeTargets?.length > 0 || mergedNames.length > 0)
 
   /** Opens or closes the merge panel, starting with no target picked. */
   const toggleMerge = () => {
@@ -426,7 +452,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   }
 
   const handleSaveAlternativeLink = async () => {
-    if (editLocked || busy || needsReview || nameConflict || needsDetails) return
+    if (editLocked || busy || needsReview || nameConflict || needsDetails || !link) return
     const value = alternativeLinkDraft.trim()
     if (!/^https:\/\/pay\.grow\.link\/[A-Za-z0-9~_-]{1,200}$/.test(value)) {
       setAlternativeLinkError('יש להזין קישור תקין מ־https://pay.grow.link/')
@@ -435,9 +461,9 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     setAlternativeLinkSaving(true)
     onRowStatusChange?.(row.student, 'loading')
     try {
-      const link = await requestPaymentLink(getAccessToken, { studentName: effectiveName, lessonStudent, phone, amount: roundedAmount, month, numberOfLessons: lessonCount, paymentProfile: details.payment_profile, invoiceDescription, previewImage, alternativeLink: value })
-      await onPaymentLinkChange?.(month, row.student, link, roundedAmount, inputs)
-      setExpandedRow(null)
+      const wrapped = await billing.alternativeLink(link, value)
+      setAlternativeLinkReady({ link: wrapped, inputs: link.inputs })
+      setAlternativeLinkDraft('')
     } catch (err) {
       setAlternativeLinkError(err.message ?? 'Failed to save the link. Try again.')
     } finally {
@@ -446,25 +472,29 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     }
   }
 
+  // A change to the payer, phone or invoice text since wrapping makes the
+  // preview title stale, so the link must be entered again.
+  const alternativeLinkUsable = !!alternativeLinkReady && alternativeLinkReady.inputs === link?.inputs
+
+  // Sends the entered link for what the student owes now: the saved balance
+  // when there is one, else this month's charge.
+  const handleSendAlternativeLink = () => {
+    if (busy || sendBlocked || needsReview || nameConflict || !alternativeLinkUsable) return
+    const amount = student ? student.remainingAgorot / 100 : roundedAmount
+    const template = details.message || defaultMessage || undefined
+    const msg = buildPaymentMessage(effectiveName, amount, month, template, lessonCount, alternativeLinkReady.link)
+    window.open(buildWhatsAppUrl(phone, msg), '_blank', 'noopener')
+  }
+
   const mintLink = async () => {
-    if (!isValidAmount(roundedAmount)) {
+    if (!isValidAmount((student?.remainingAgorot ?? 0) / 100)) {
       onRowStatusChange?.(row.student, { error: 'Invalid amount.' })
       return
     }
     onRowStatusChange?.(row.student, 'loading')
     try {
-      const link = await requestPaymentLink(getAccessToken, {
-        studentName: effectiveName,
-        lessonStudent,
-        phone,
-        amount: roundedAmount,
-        month,
-        numberOfLessons: lessonCount,
-        paymentProfile: details.payment_profile,
-        invoiceDescription,
-        previewImage,
-      })
-      await onPaymentLinkChange?.(month, row.student, link, roundedAmount, inputs)
+      if (!collectionReady) throw new Error('Save this month and resolve any payment review before preparing links.')
+      await billing.prepare(student, link)
       onRowStatusChange?.(row.student, null)
     } catch (err) {
       onRowStatusChange?.(row.student, { error: err.message ?? 'Failed to create the link. Try again.' })
@@ -472,28 +502,24 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   }
 
   const handleSendClick = async () => {
-    if (busy || needsReview || nameConflict || sendBlocked) return
+    if (busy || needsReview || nameConflict || sendBlocked || !collectionReady) return
     if (linkUsable) {
+      // The whole balance due, earlier months included, is what the link charges.
       const template = details.message || defaultMessage || undefined
-      const msg = buildPaymentMessage(effectiveName, roundedAmount, month, template, lessonCount, linkEntry.link)
+      const msg = buildPaymentMessage(effectiveName, student.remainingAgorot / 100, month, template, lessonCount, request.link)
       window.open(buildWhatsAppUrl(phone, msg), '_blank', 'noopener')
       return
     }
     await mintLink()
   }
 
-  const handleRegenerate = async (e) => {
-    e.stopPropagation()
-    if (busy || needsReview || nameConflict || sendBlocked) return
-    await mintLink()
-  }
 
   return (
     <>
       <tr className={styles.row}>
         <td>
           <span className={styles.studentCell}>
-            {onRemove && (
+            {onRemove && !row.billing_only && (
               <button
                 className={styles.removeBtn}
                 onClick={handleRemove}
@@ -515,7 +541,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
                 ⇄
               </button>
             )}
-            {row.student}
+            <bdi dir="auto">{row.student}</bdi>
+            {student && paymentStatus(student, month).status === 'check' && <StatusChip status="check" />}
             {custom && <span className={styles.customBadge}>custom</span>}
             {mergedNames.length > 0 && (
               <span className={styles.customBadge} title={`Calendar events named ${mergedNames.join(', ')} are billed as ${row.student}`}>
@@ -602,6 +629,9 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
                       className={styles.priceInput}
                       value={draft?.[d] ?? prices[d]}
                       onChange={e => setDraft(prev => ({ ...prev, [d]: e.target.value }))}
+                      // Locked while saving, so a later edit can't be dropped when the save closes the editor.
+                      // Read-only rather than disabled keeps keyboard focus if the save fails.
+                      readOnly={savingPrice}
                       autoFocus
                     />
                   : <span
@@ -649,8 +679,9 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
           ) : editing ? (
             <div className={styles.amountEditRow}>
               <span className={styles.amountValue}>₪{roundedAmount}</span>
-              <button className={styles.miniSave} onClick={handleSave} title="Save price">✓</button>
-              <button className={styles.miniCancel} onClick={() => setEditing(false)} title="Cancel">✕</button>
+              <button className={styles.miniSave} onClick={handleSave} title="Save price" aria-disabled={savingPrice}>✓</button>
+              <button className={styles.miniCancel} onClick={() => { if (savingPrice) return; setEditing(false); setPriceError(null) }} title="Cancel" aria-disabled={savingPrice}>✕</button>
+              {priceError && <span role="alert" className={styles.phoneErrorMsg}>{priceError}</span>}
             </div>
           ) : (
             <span
@@ -668,6 +699,11 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
             </span>
           )}
         </td>
+        <td className={styles.center}>
+          <span className={styles.owed}>{student ? `₪${formatMoney(student.remainingAgorot)}` : billing?.error ? 'Status unavailable' : COPY.billing.notBilled}</span>
+          {student && !saved && <p>Charge differs from saved invoice. Save or adjust it first.</p>}
+          {student && <BillingActions student={student} billing={billing} previewCharge={Math.round(roundedAmount * 100)} />}
+        </td>
         <td className={styles.waCell}>
           <button className={styles.alternativeLinkBtn} onClick={() => { setAlternativeLinkDraft(''); setAlternativeLinkError(''); setExpandedRow(alternativeLinkOpen ? null : `alternative:${row.student}`) }} disabled={editLocked || needsDetails || needsReview || nameConflict || busy} title="הזן קישור Grow חלופי לשליחה ב־WhatsApp">קישור חלופי</button>
           {nameConflict ? (
@@ -683,16 +719,19 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
               {!phone ? '📱 הוסף טלפון' : '⚠️ הוסף שם משלם'}
             </button>
           ) : errorMessage ? (
-            <button className={styles.waChipError} onClick={handleSendClick} title={sendBlocked ? STALE_HINT : errorMessage} disabled={busy || sendBlocked}>
+            <button className={styles.waChipError} onClick={handleSendClick} title={sendHint ?? errorMessage} disabled={busy || sendBlocked || !collectionReady}>
               {busy ? '…' : '⚠️ נסה שוב'}
             </button>
           ) : linkUsable ? (
             <span className={styles.waReadyGroup}>
-              <button className={styles.waChipReady} onClick={handleSendClick} disabled={busy || sendBlocked} title={sendBlocked ? STALE_HINT : undefined}>📱 שלח</button>
-              <button className={styles.regenBtn} onClick={handleRegenerate} disabled={busy || sendBlocked} title={sendBlocked ? STALE_HINT : 'Create a new link'}>↻</button>
+              <button className={styles.waChipReady} onClick={handleSendClick} disabled={busy || sendBlocked || !collectionReady} title={sendHint}>📱 שלח</button>
+            </span>
+          ) : linkNeedsClosing ? (
+            <span className={`${styles.waChipMissing} ${styles.waChipStatic}`} title={request.inputs && request.inputs === link?.inputs ? 'This link needs review. Resolve it in Grow under Manage payments before preparing another.' : 'Payment details changed since this link was made. Close it in Grow and record that under Manage payments before preparing another.'}>
+              ⚠️ קישור קיים
             </span>
           ) : (
-            <button className={styles.waChipPrepare} onClick={handleSendClick} disabled={busy || sendBlocked} title={sendBlocked ? STALE_HINT : "Creates the payment link — click again to send once it's ready"}>
+            <button className={styles.waChipPrepare} onClick={handleSendClick} disabled={busy || sendBlocked || !collectionReady} title={sendHint ?? "Creates the payment link — click again to send once it's ready"}>
               {busy ? '…' : '🔗 הכן קישור'}
             </button>
           )}
@@ -706,6 +745,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
               <input id={`alternative-link-${row.student}`} type="url" className={styles.phoneInput} style={{ width: 320 }} placeholder="https://..." value={alternativeLinkDraft} onChange={e => { setAlternativeLinkDraft(e.target.value); setAlternativeLinkError('') }} dir="ltr" />
               <button className={styles.btnSavePhone} onClick={handleSaveAlternativeLink} disabled={editLocked || busy}>{alternativeLinkSaving ? '…' : 'שמור'}</button>
               <button className={styles.btnCancelPhone} onClick={() => setExpandedRow(null)}>ביטול</button>
+              {alternativeLinkUsable && <button className={styles.waChipReady} onClick={handleSendAlternativeLink} disabled={busy || sendBlocked}>📱 שלח קישור חלופי</button>}
               {alternativeLinkError && <span className={styles.phoneErrorMsg} role="alert">{alternativeLinkError}</span>}
             </div>
           </td>
@@ -713,7 +753,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
       )}
       {isExpanded && (
         <tr className={styles.expandRow}>
-          <td colSpan={7} className={styles.expandCell}>
+          <td colSpan={8} className={styles.expandCell}>
             <div className={styles.expandInner}>
               <span className={styles.expandLabel}>{phone ? `שם המשלם עבור ${row.student}:` : `📱 ${row.student}:`}</span>
               {!phone && (
@@ -755,7 +795,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
       )}
       {mergeOpen && (
         <tr className={styles.expandRow}>
-          <td colSpan={7} className={styles.expandCell}>
+          <td colSpan={8} className={styles.expandCell}>
             <div className={styles.reviewList}>
               {mergedNames.map(name => (
                 <div key={name} className={styles.expandInner}>
@@ -794,7 +834,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
       )}
       {reviewOpen && (
         <tr className={styles.expandRow}>
-          <td colSpan={7} className={styles.expandCell}>
+          <td colSpan={8} className={styles.expandCell}>
             <div className={styles.reviewList}>
               {row.review_items.map(item => (
                 <ReviewItem
@@ -809,8 +849,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
                     // Answers under older spellings are cleared, so the one
                     // just saved (or the cleared state) is what shows.
                     const older = storedReviewNames(item, reviewResolutions, month, row).filter(n => n !== row.student)
-                    await onReviewResolutionChange?.(reviewKey(month, row.student, item.id), resolution)
-                    for (const name of older) await onReviewResolutionChange?.(reviewKey(month, name, item.id), null)
+                    await onReviewResolutionChange?.(month, row.student, item.id, resolution)
+                    for (const name of older) await onReviewResolutionChange?.(month, name, item.id, null)
                     // The last open item answered: the row is settled, so the panel closes.
                     const othersSettled = row.review_items.every(other => other.id === item.id || reviewResolution(other, reviewResolutions, month, row))
                     if (resolution && othersSettled) setExpandedRow(null)

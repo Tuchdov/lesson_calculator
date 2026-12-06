@@ -1,12 +1,15 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react'
 import { useAuth } from './hooks/useAuth.js'
 import { useUserSettings } from './hooks/useUserSettings.js'
 import { useCalendarData } from './hooks/useCalendarData.js'
+import { useBilling } from './hooks/useBilling.js'
 import { normalizeStudentName, currentMonthKey, addStudentMerge, removeStudentMerge } from './lib/calendarPayments.js'
 import { loadCalculation, saveCalculation } from './lib/calculationStore.js'
-import { loadAmountOverrides, saveAmountOverride, loadLessonOverrides, saveLessonOverride, loadPaymentLinks, savePaymentLink, loadReviewResolutions, saveReviewResolution, loadTierOverrides, saveTierOverride, loadExcludedStudents, saveExcludedStudent } from './lib/payments.js'
+import { loadAmountOverrides, loadLessonOverrides, loadReviewResolutions, loadTierOverrides, loadExcludedStudents, choicesToMaps, mapsToChoices } from './lib/payments.js'
+import { attentionCount } from './lib/billing.js'
 import { AuthScreen } from './components/AuthScreen.jsx'
 import { Sidebar } from './components/Sidebar.jsx'
+import { PaymentsPage } from './components/PaymentsPage.jsx'
 import { CalculatorPage } from './components/CalculatorPage.jsx'
 import { CustomPricesPage } from './components/CustomPricesPage.jsx'
 import { SettingsPage } from './components/SettingsPage.jsx'
@@ -14,28 +17,44 @@ import styles from './App.module.css'
 
 /**
  * Root component: owns auth, settings and the per-account override stores, and
- * routes between the calculator, custom prices and settings pages.
+ * routes between the Payments, Bill this month (calculator), Custom Prices
+ * and Settings pages. Payments is the home page.
  * @returns {import('react').ReactNode} The signed-in app, or the sign-in screen.
  */
 export default function App() {
   const { accessToken, userEmail, signIn, signOut, error: authError, getValidAccessToken } = useAuth()
-  const { settings, saveSettings, isReady } = useUserSettings(userEmail)
-  const [page, setPage] = useState('calculator')
+  const { settings, saveSettings, isReady, choices, saveInvoiceChoice, choiceConflicts = [], resolveChoice,
+    localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice, retrySync, priceReview, acknowledgePrices } = useUserSettings(userEmail, getValidAccessToken)
+  const accountSession = useRef(null)
+  useLayoutEffect(() => {
+    accountSession.current = { userEmail }
+    return () => { accountSession.current = null }
+  }, [userEmail])
+  const [choosing, setChoosing] = useState(false)
+  const [chooseError, setChooseError] = useState(null)
+  const [page, setPage] = useState('payments')
   const [config, setConfig] = useState(null)
   const [dirty, setDirty] = useState(false)
   const [amountOverrides, setAmountOverrides] = useState({})
   const [lessonOverrides, setLessonOverrides] = useState({})
-  const [paymentLinks, setPaymentLinks] = useState({})
   const [reviewResolutions, setReviewResolutions] = useState({})
   const [tierOverrides, setTierOverrides] = useState({})
   const [excludedStudents, setExcludedStudents] = useState({})
   const [month, setMonth] = useState(currentMonthKey)
+  // The Payments page's month, separate from the one being billed.
+  const [paymentsMonth, setPaymentsMonth] = useState(currentMonthKey)
+  // Read here, not in PaymentsPage, so the sidebar can count the notices
+  // waiting on the teacher from any page.
+  const payments = useBilling(getValidAccessToken, userEmail, paymentsMonth)
   // Payment-link progress per student; kept here (not in CalculatorPage) so a
-  // run that is still in flight when you change pages stays visible.
+  // run that is still in flight when you change pages stays visible. The links
+  // themselves live in the billing ledger (useBilling).
   const [preparing, setPreparing] = useState(false)
   const [prepareStatus, setPrepareStatus] = useState({})
   // The account the in-memory state belongs to (see resetForAccount).
   const lastEmailRef = useRef(null)
+  // Whether the saved per-month choices have replaced this browser's copies.
+  const choicesSynced = useRef(false)
 
   // Guards navigation away from a page with unsaved changes (currently only
   // Custom Prices reports dirty state, e.g. a pending import not yet saved).
@@ -46,6 +65,7 @@ export default function App() {
     if (dirty && !window.confirm('You have unsaved changes on this page. Discard them?')) return
     setDirty(false)
     setPage(nextPage)
+    if (nextPage === 'payments') void payments.refresh()
   }
 
   useEffect(() => {
@@ -65,28 +85,64 @@ export default function App() {
     const stores = [
       [loadAmountOverrides, setAmountOverrides, 'amount overrides'],
       [loadLessonOverrides, setLessonOverrides, 'lesson overrides'],
-      [loadPaymentLinks, setPaymentLinks, 'payment links'],
       [loadReviewResolutions, setReviewResolutions, 'review answers'],
       [loadTierOverrides, setTierOverrides, 'price tier overrides'],
       [loadExcludedStudents, setExcludedStudents, 'removed students'],
     ]
+    choicesSynced.current = false
     for (const [load, set, label] of stores) {
       set({})
       load(userEmail)
-        .then(value => { if (current) set(value) })
+        // This browser's copy shows only until the saved choices arrive.
+        .then(value => { if (current && !choicesSynced.current) set(value) })
         .catch(err => console.error(`Failed to load ${label}:`, err))
     }
     return () => { current = false }
   }, [userEmail])
 
-  // A Prepare-all run that finishes after a switch to another account must not
-  // write the previous account's links or progress into this one's state.
-  const sameAccount = (email) => lastEmailRef.current === email
-  const handlePaymentLinkChange = async (month, student, link, amount, inputs) => {
-    const email = userEmail
-    const next = await savePaymentLink(email, month, student, link, amount, inputs)
-    if (sameAccount(email)) setPaymentLinks(next)
+  // Once settings are synced, the saved choices replace this browser's copies
+  // (which stay as the offline cache). `choices` is null until then. When the
+  // server can't be reached it stays null, unless edits wait in the outbox:
+  // then it is the cache with those edits applied.
+  useEffect(() => {
+    if (!userEmail || !choices) return
+    const maps = choicesToMaps(choices)
+    choicesSynced.current = true
+    let current = true
+    queueMicrotask(() => {
+      if (!current) return
+      setAmountOverrides(maps.amount)
+      setLessonOverrides(maps.lesson)
+      setTierOverrides(maps.tier)
+      setReviewResolutions(maps.review)
+      setExcludedStudents(maps.excluded)
+    })
+    return () => { current = false }
+  }, [userEmail, choices])
+
+  /**
+   * Saves one per-month choice (payments.js saveChoice): on the server when
+   * synced, otherwise in the outbox for the next sync.
+   * @param {object} choice kind, month, key and value (null clears it).
+   * @param {Function} set Updates that kind's in-memory map.
+   * @returns {Promise<void>}
+   */
+  const handleChoice = async (choice, set) => {
+    const active = accountSession.current
+    const key = `${choice.month}:${choice.key}`
+    const { value: next } = await saveInvoiceChoice(choice)
+    if (accountSession.current === active) set(previous => {
+      const updated = { ...previous }
+      if (next != null) updated[key] = next
+      else delete updated[key]
+      return updated
+    })
+
   }
+
+  // A Prepare-all run that finishes after a switch to another account must not
+  // write the previous account's progress into this one's state.
+  const sameAccount = (email) => lastEmailRef.current === email
   const handlePrepareStatusChange = (update) => {
     if (sameAccount(userEmail)) setPrepareStatus(update)
   }
@@ -94,23 +150,11 @@ export default function App() {
     if (sameAccount(userEmail)) setPreparing(value)
   }
 
-  const handleAmountOverrideChange = async (month, student, amount) => {
-    const email = userEmail
-    const next = await saveAmountOverride(email, month, student, amount)
-    if (sameAccount(email)) setAmountOverrides(next)
-  }
+  const handleAmountOverrideChange = (month, student, amount) => handleChoice({ kind: 'amount', month, key: student, value: amount }, setAmountOverrides)
 
-  const handleTierOverrideChange = async (month, student, tier) => {
-    const email = userEmail
-    const next = await saveTierOverride(email, month, student, tier)
-    if (sameAccount(email)) setTierOverrides(next)
-  }
+  const handleTierOverrideChange = (month, student, tier) => handleChoice({ kind: 'tier', month, key: student, value: tier }, setTierOverrides)
 
-  const handleExcludedStudentChange = async (month, student, excluded) => {
-    const email = userEmail
-    const next = await saveExcludedStudent(email, month, student, excluded)
-    if (sameAccount(email)) setExcludedStudents(next)
-  }
+  const handleExcludedStudentChange = (month, student, excluded) => handleChoice({ kind: 'excluded', month, key: student, value: excluded }, setExcludedStudents)
 
   /**
    * Persists a lesson-count override (or clears it with null) and, if the same
@@ -120,35 +164,70 @@ export default function App() {
    * @param {object | null} counts Replacement lesson counts, or null to clear.
    * @returns {Promise<void>}
    */
-  const handleLessonOverrideChange = async (month, student, counts) => {
-    const email = userEmail
-    const next = await saveLessonOverride(email, month, student, counts)
-    if (sameAccount(email)) setLessonOverrides(next)
-  }
+  const handleLessonOverrideChange = (month, student, counts) => handleChoice({ kind: 'lesson', month, key: student, value: counts }, setLessonOverrides)
 
-  const handleReviewResolutionChange = async (itemKey, resolution) => {
-    const email = userEmail
-    const next = await saveReviewResolution(email, itemKey, resolution)
-    if (sameAccount(email)) setReviewResolutions(next)
-  }
+  /**
+   * Saves, or clears with null, the answer for one review item (stored under
+   * rowPricing.js reviewKey).
+   * @param {string} month Month key of the invoice.
+   * @param {string} student Student name the answer is saved under.
+   * @param {string} itemId Review item (event) id.
+   * @param {object | null} resolution {mode, amount?}, or null.
+   * @returns {Promise<void>}
+   */
+  const handleReviewResolutionChange = (month, student, itemId, resolution) => handleChoice({ kind: 'review', month, key: `${student}:${itemId}`, value: resolution }, setReviewResolutions)
 
-  // `students` is every saved spelling the new rate applies to; one save, so
-  // the spellings can't overwrite each other through a stale `settings`.
+  // Updater saves build on the latest saved copy, so quick edits to different
+  // students can't overwrite each other through a stale `settings`.
+  // `students` is every saved spelling the new rate applies to.
   const handleCustomPriceChange = async (students, prices) => {
-    const custom_prices = { ...settings.custom_prices }
-    for (const student of [].concat(students)) custom_prices[student] = prices
-    await saveSettings({ ...settings, custom_prices })
+    await saveSettings(latest => {
+      const custom_prices = { ...latest.custom_prices }
+      for (const student of [].concat(students)) custom_prices[student] = prices
+      return { ...latest, custom_prices }
+    })
   }
 
   const handleCustomerDetailChange = async (student, details) => {
-    const next = {
-      ...settings,
+    await saveSettings(latest => ({
+      ...latest,
       customer_details: {
-        ...settings.customer_details,
-        [student]: { ...settings.customer_details?.[student], ...details },
+        ...latest.customer_details,
+        [student]: { ...latest.customer_details?.[student], ...details },
       },
+    }))
+  }
+
+  /**
+   * Resolves the browser-vs-saved choice; a failed save leaves the banner up.
+   * @param {Function} choose applyLocalCopy or keepSavedCopy.
+   * @returns {Promise<void>}
+   */
+  const handleChooseCopy = async choose => {
+    if (choosing || (dirty && !window.confirm('You have unsaved changes on this page. Discard them?'))) return
+    const active = accountSession.current
+    setChoosing(true)
+    setChooseError(null)
+    try {
+      await choose()
+      if (accountSession.current === active) setDirty(false)
+    } catch (err) {
+      if (accountSession.current === active) setChooseError(err?.message || "Couldn't save — please try again.")
+    } finally {
+      if (accountSession.current === active) setChoosing(false)
     }
-    await saveSettings(next)
+  }
+
+  const handleResolveChoice = async (conflict, keepSaved) => {
+    if (choosing) return
+    const active = accountSession.current
+    setChoosing(true)
+    setChooseError(null)
+    try { await resolveChoice(conflict, keepSaved) } catch (err) {
+      if (accountSession.current === active) setChooseError(err.message)
+    } finally {
+      if (accountSession.current === active) setChoosing(false)
+    }
   }
 
   const effectiveConfig = useMemo(() => {
@@ -205,8 +284,11 @@ export default function App() {
    */
   const handleMergeStudents = async (from, into) => {
     const mergeMonth = calcSummary?.month ?? month
-    const student_merges = addStudentMerge(settings.student_merges, from, into, mergeMonth)
-    await saveSettings({ ...settings, student_merges })
+    let student_merges
+    await saveSettings(latest => {
+      student_merges = addStudentMerge(latest.student_merges, from, into, mergeMonth)
+      return { ...latest, student_merges }
+    })
     await calendar.calculate(mergeMonth, { ...calcConfig, student_merges })
   }
 
@@ -218,8 +300,11 @@ export default function App() {
    */
   const handleUnmergeStudent = async (name) => {
     const unmergeMonth = calcSummary?.month ?? month
-    const student_merges = removeStudentMerge(settings.student_merges, name, unmergeMonth)
-    await saveSettings({ ...settings, student_merges })
+    let student_merges
+    await saveSettings(latest => {
+      student_merges = removeStudentMerge(latest.student_merges, name, unmergeMonth)
+      return { ...latest, student_merges }
+    })
     await calendar.calculate(unmergeMonth, { ...calcConfig, student_merges })
   }
   // Every spelling a row answers to, so an imported price under the plain
@@ -234,6 +319,7 @@ export default function App() {
     setPreparing(false)
   }, [resetCalculation])
   useEffect(() => {
+    queueMicrotask(() => { setChoosing(false); setChooseError(null) })
     if (!userEmail) return
     if (lastEmailRef.current && lastEmailRef.current !== userEmail) resetForAccount()
     lastEmailRef.current = userEmail
@@ -264,10 +350,60 @@ export default function App() {
 
   return (
     <div className={styles.shell}>
-      <Sidebar page={page} onNavigate={handleNavigate} userEmail={userEmail} onSignOut={signOut} />
+      <Sidebar page={page} onNavigate={handleNavigate} userEmail={userEmail} onSignOut={signOut} attention={attentionCount(payments.data)} />
       <main className={styles.main}>
+        {syncNotice && <p className={styles.notice} role="alert">{syncNotice} {retrySync && <button type="button" onClick={retrySync}>Retry sync</button>}</p>}
+        {choiceConflicts.length > 0 && (
+          <section className={styles.notice} aria-label="Monthly choices to review">
+            <p>Review these monthly choices before issuing the affected invoices.</p>
+            {choiceConflicts.map(conflict => {
+              const saved = choices?.find(row => row.month === conflict.month && row.kind === conflict.kind && row.key === conflict.key)
+              return <div key={conflict.id}>
+                <p>{conflict.month} · {conflict.key} · {({
+                  amount: 'Adjusted amount', lesson: 'Lesson counts', tier: 'Discount', review: 'Review answer', excluded: 'Excluded student',
+                })[conflict.kind]}</p>
+                <p>Saved: {saved?.value == null ? 'cleared' : JSON.stringify(saved.value)} · Other edit: {conflict.value == null ? 'cleared' : JSON.stringify(conflict.value)}</p>
+                <div className={styles.noticeActions}>
+                  <button type="button" disabled={choosing} onClick={() => handleResolveChoice({ ...conflict, baseRevision: saved?.revision ?? 0 }, true)}>Keep saved choice</button>
+                  <button type="button" disabled={choosing} onClick={() => handleResolveChoice({ ...conflict, baseRevision: saved?.revision ?? 0 }, false)}>Use other edit</button>
+                </div>
+              </div>
+            })}
+            {!localCopy && chooseError && <p role="alert">{chooseError}</p>}
+          </section>
+        )}
+        {priceReview && !priceReview.reviewed && page !== 'calculator' &&
+          <p className={styles.notice} role="status">Imported prices were rounded to agorot. <button type="button" onClick={() => handleNavigate('calculator')}>Review changed prices</button></p>}
+        {localCopy && (
+          <div className={styles.notice} role="status">
+            <p>
+              This browser had different settings from the ones saved for your
+              account. The saved ones are in use; this browser's are kept here
+              until you choose.
+            </p>
+            <div className={styles.noticeActions}>
+              <button className={styles.noticePrimary} onClick={() => handleChooseCopy(applyLocalCopy)} disabled={choosing}>Use this browser's settings</button>
+              <button className={styles.noticeSecondary} onClick={() => handleChooseCopy(keepSavedCopy)} disabled={choosing}>Keep saved settings</button>
+            </div>
+            {chooseError && <p role="alert">{chooseError}</p>}
+          </div>
+        )}
+        {page === 'payments' && (
+          <PaymentsPage
+            key={userEmail}
+            billing={payments}
+            defaultInvoiceDescription={settings.default_invoice_description}
+            month={paymentsMonth}
+            onMonthChange={setPaymentsMonth}
+            customerDetails={settings.customer_details}
+            onCustomerDetailChange={handleCustomerDetailChange}
+            onNavigate={handleNavigate}
+          />
+        )}
         {page === 'calculator' && (
           <CalculatorPage
+            key={userEmail}
+            userEmail={userEmail}
             getAccessToken={getValidAccessToken}
             config={effectiveConfig}
             calendar={calendar}
@@ -288,20 +424,22 @@ export default function App() {
             onLessonOverrideChange={handleLessonOverrideChange}
             excludedStudents={excludedStudents}
             onExcludedStudentChange={handleExcludedStudentChange}
-            paymentLinks={paymentLinks}
-            onPaymentLinkChange={handlePaymentLinkChange}
             preparing={preparing}
             onPreparingChange={handlePreparingChange}
             prepareStatus={prepareStatus}
             onPrepareStatusChange={handlePrepareStatusChange}
             reviewResolutions={reviewResolutions}
             onReviewResolutionChange={handleReviewResolutionChange}
+            choiceConflicts={choiceConflicts}
+            priceReview={priceReview}
+            onAcknowledgePrices={acknowledgePrices}
             onMergeStudents={handleMergeStudents}
             onUnmergeStudent={handleUnmergeStudent}
           />
         )}
         {page === 'custom-prices' && (
           <CustomPricesPage
+            key={revision}
             settings={settings}
             onSave={saveSettings}
             availableStudents={knownStudents}
@@ -310,10 +448,13 @@ export default function App() {
         )}
         {page === 'settings' && (
           <SettingsPage
+            key={revision}
             config={config}
             settings={settings}
             onSave={saveSettings}
+            onDirtyChange={setDirty}
             getAccessToken={getValidAccessToken}
+            exportData={() => ({ exportedAt: new Date().toISOString(), settings, choices: mapsToChoices({ amount: amountOverrides, lesson: lessonOverrides, tier: tierOverrides, review: reviewResolutions, excluded: excludedStudents }) })}
           />
         )}
       </main>

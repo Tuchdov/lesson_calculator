@@ -156,6 +156,10 @@ export function amountChanged(storedAmount, currentAmount) {
   return Math.round(storedAmount * 100) !== Math.round(currentAmount * 100)
 }
 
+// The evidence a payment marked paid on the Payments page is recorded with:
+// the teacher saw the money herself, and the ledger needs at least 5 characters.
+export const MARK_PAID_EVIDENCE = 'Marked paid on Payments page'
+
 // --- Make payment profile ------------------------------------------------------
 
 // What the Make scenario's Router treats as the default route; the server
@@ -255,10 +259,21 @@ function readRecord(key, storage) {
   const raw = storage.getItem(key)
   if (!raw) return {}
   try {
-    return JSON.parse(raw)
+    const value = JSON.parse(raw)
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   } catch {
     return {}
   }
+}
+
+/**
+ * Whether two stored entries are the same (as read back from storage).
+ * @param {*} a One entry.
+ * @param {*} b The other.
+ * @returns {boolean} Whether they match.
+ */
+function sameRecord(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b)
 }
 
 /**
@@ -270,12 +285,14 @@ function readRecord(key, storage) {
  * @returns {Promise<object>} The record after the change.
  */
 function withRecord(key, storage, mutate) {
-  const queued = (writeQueues.get(key) ?? Promise.resolve()).then(() => {
+  const write = () => {
     const all = readRecord(key, storage)
     mutate(all)
     storage.setItem(key, JSON.stringify(all))
     return all
-  })
+  }
+  const queued = (writeQueues.get(key) ?? Promise.resolve()).then(() =>
+    globalThis.navigator?.locks ? globalThis.navigator.locks.request(key, write) : write())
   // Swallow so a failed write doesn't permanently wedge the queue for this
   // key; the caller still sees the rejection via the returned `queued`.
   writeQueues.set(key, queued.catch(() => {}))
@@ -296,7 +313,73 @@ function withRecord(key, storage, mutate) {
  */
 export async function loadPaymentLinks(email, storage = globalThis.localStorage) {
   const key = LINKS_KEY_PREFIX + await sha256Hex(email)
-  return readRecord(key, storage)
+  return withRecord(key, storage, (all) => {
+    const now = new Date()
+    const cutoff = now.getFullYear() * 12 + now.getMonth() - 5
+    for (const invoice of Object.keys(all)) {
+      const match = /^(\d{4})-(\d{2}):/.exec(invoice)
+      if (match && Number(match[2]) >= 1 && Number(match[2]) <= 12 && Number(match[1]) * 12 + Number(match[2]) - 1 < cutoff) delete all[invoice]
+    }
+  })
+}
+
+export async function pruneImportedPaymentLinks(email, imported, storage = globalThis.localStorage) {
+  const now = new Date()
+  const cutoff = now.getFullYear() * 12 + now.getMonth() - 5
+  return removeStoredLinks(email, imported, storage, (invoice, stored, record) => {
+    const [year, month] = invoice.slice(0, 7).split('-').map(Number)
+    return year * 12 + month - 1 < cutoff && stored?.link === record.link && stored?.amount === record.amount
+  })
+}
+
+/**
+ * Deletes the given stored links that `matches` accepts.
+ * @param {string} email The signed-in user's email, hashed into the storage key.
+ * @param {object} links Links keyed by `{month}:{student}`.
+ * @param {Storage} storage The store.
+ * @param {Function} matches (invoice, stored, given) => whether to delete.
+ * @returns {Promise<object>} All links after the change.
+ */
+async function removeStoredLinks(email, links, storage, matches) {
+  const key = LINKS_KEY_PREFIX + await sha256Hex(email)
+  return withRecord(key, storage, all => {
+    for (const [invoice, record] of Object.entries(links)) {
+      if (Object.hasOwn(all, invoice) && matches(invoice, all[invoice], record)) delete all[invoice]
+    }
+  })
+}
+
+/**
+ * Removes stored links the billing server can never import, once the teacher
+ * dismissed the warning about them.
+ * @param {string} email The signed-in user's email, hashed into the storage key.
+ * @param {object} links The links to remove, keyed by `{month}:{student}`.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<object>} All links after the change.
+ */
+export async function removeUnimportableLinks(email, links, storage = globalThis.localStorage) {
+  // Skipped entries may be corrupt objects, so compare their JSON.
+  return removeStoredLinks(email, links, storage, (_invoice, stored, record) => JSON.stringify(stored) === JSON.stringify(record))
+}
+
+export function usableBillingLink(request, inputs) {
+  return request?.reusable && request.link && request.inputs && request.inputs === inputs ? request.link : null
+}
+
+/**
+ * Migration reads without pruning or deleting the original browser records
+ * (useBilling.js imports them into the ledger).
+ * @param {string} email The signed-in user's email, hashed into the storage
+ *   key.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<object>} Links keyed by `{month}:{student}`.
+ */
+export async function loadLegacyPaymentLinks(email, storage = globalThis.localStorage) {
+  const raw = storage.getItem(LINKS_KEY_PREFIX + await sha256Hex(email))
+  if (raw === null) return {}
+  const value = JSON.parse(raw)
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Historical link storage is unreadable.')
+  return value
 }
 
 /**
@@ -554,5 +637,262 @@ export async function saveExcludedStudent(email, month, student, excluded, stora
     const k = invoiceKey(month, student)
     if (!excluded) delete all[k]
     else all[k] = true
+  })
+}
+
+// --- Per-month choices in the database ---------------------------------------
+// The five stores above are the teacher's per-month choices. The database
+// (settingsRepository.js) keeps them as {month, kind, key, value} rows; the
+// app keeps reading them as maps keyed `{month}:{student}` (review answers:
+// `{month}:{student}:{itemId}`), and the stores above become the offline cache.
+
+/**
+ * Each choice kind and the store it is cached in.
+ */
+export const CHOICE_STORES = {
+  amount: OVERRIDES_KEY_PREFIX,
+  lesson: LESSON_OVERRIDES_KEY_PREFIX,
+  tier: TIER_KEY_PREFIX,
+  review: REVIEW_KEY_PREFIX,
+  excluded: EXCLUDED_KEY_PREFIX,
+}
+
+/**
+ * Database rows as the maps the app reads, one per kind.
+ * @param {object[]} choices {month, kind, key, value} rows.
+ * @returns {Record<string, object>} Maps keyed by kind, e.g. `amount`.
+ */
+export function choicesToMaps(choices) {
+  const maps = Object.fromEntries(Object.keys(CHOICE_STORES).map(kind => [kind, {}]))
+  for (const { month, kind, key, value } of choices ?? []) {
+    if (!Object.hasOwn(maps, kind)) continue
+    if (value === null) delete maps[kind][`${month}:${key}`]
+    else maps[kind][`${month}:${key}`] = value
+  }
+  return maps
+}
+
+/**
+ * The app's maps as database rows. Entries whose key doesn't start with a
+ * "YYYY-MM:" month are skipped, since they could never apply to an invoice.
+ * @param {Record<string, object>} maps Maps keyed by kind (choicesToMaps).
+ * @returns {object[]} {month, kind, key, value} rows.
+ */
+export function mapsToChoices(maps) {
+  const rows = []
+  for (const kind of Object.keys(CHOICE_STORES)) {
+    for (const [mapKey, value] of Object.entries(maps?.[kind] ?? {})) {
+      const match = /^(\d{4}-(?:0[1-9]|1[0-2])):(.+)$/.exec(mapKey)
+      if (match && value != null) rows.push({ month: match[1], kind, key: match[2], value })
+    }
+  }
+  return rows
+}
+
+/**
+ * Everything this browser has cached for the account, as maps by kind.
+ * @param {string} email The signed-in user's email, hashed into the storage
+ *   keys.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<Record<string, object>>} Maps keyed by kind.
+ */
+export async function loadLocalChoices(email, storage = globalThis.localStorage) {
+  const hash = await sha256Hex(email)
+  return Object.fromEntries(Object.entries(CHOICE_STORES).map(([kind, prefix]) => [kind, readRecord(prefix + hash, storage)]))
+}
+
+/**
+ * Replaces this browser's cached choices with the saved ones, through the
+ * same write queue as single saves so a save in flight isn't lost.
+ * @param {string} email The signed-in user's email, hashed into the storage
+ *   keys.
+ * @param {Record<string, object>} maps Maps keyed by kind.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<void>}
+ */
+export async function cacheChoices(email, maps, storage = globalThis.localStorage) {
+  const hash = await sha256Hex(email)
+  await Promise.all(Object.entries(CHOICE_STORES).map(([kind, prefix]) => withRecord(prefix + hash, storage, all => {
+    for (const key of Object.keys(all)) delete all[key]
+    Object.assign(all, maps[kind] ?? {})
+  })))
+}
+
+/**
+ * Saves one per-month choice: on the server first when synced (so a failed
+ * save leaves everything as it was and the caller shows the error), queued in
+ * the outbox when working offline, then in this browser's store. A failed
+ * cache write after a server save still returns the saved choice.
+ * @param {string} email The signed-in user's email, hashed into the storage
+ *   keys.
+ * @param {object} choice kind, month, key (review answers: "student:itemId")
+ *   and value (null clears it).
+ * @param {Function | null} remote Saves the row on the server, or null when
+ *   working offline.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<object>} That kind's map after the change.
+ */
+export async function saveChoice(email, { kind, month, key, value, ...metadata }, remote, storage) {
+  // An exclusion is stored as true; bringing the student back clears it.
+  const row = { ...metadata, month, kind, key, value: kind === 'excluded' ? (value ? true : null) : value ?? null }
+  const save = {
+    amount: () => saveAmountOverride(email, month, key, row.value, storage),
+    lesson: () => saveLessonOverride(email, month, key, row.value, storage),
+    tier: () => saveTierOverride(email, month, key, row.value, storage),
+    review: () => saveReviewResolution(email, invoiceKey(month, key), row.value, storage),
+    excluded: () => saveExcludedStudent(email, month, key, !!row.value, storage),
+  }[kind]
+  if (!save) throw new Error(`Unknown invoice choice: ${kind}.`)
+  if (remote) await remote(row)
+  else await queuePendingChoice(email, row, storage)
+  try {
+    return await save()
+  } catch {
+    // The choice was acknowledged or durably queued. Cache failures must not report that
+    // save as refused or leave the caller showing the previous value.
+    let all = {}
+    try { all = readRecord(CHOICE_STORES[kind] + await sha256Hex(email), storage) } catch { /* blocked cache */ }
+    const mapKey = invoiceKey(month, key)
+    if (row.value === null) delete all[mapKey]
+    else all[mapKey] = row.value
+    return all
+  }
+}
+
+// --- Outbox: changes made while the server can't be reached ------------------
+// vocalCalc:settingsPending:<hash> = { version, settings: {doc, baseVersion},
+// choices: {"kind|month|key": row} }. `version` is the last server version this
+// browser saw; an offline settings save keeps the version it was based on, so
+// the next sync can tell whether the account changed meanwhile. Choices are
+// last write wins, so they are simply sent again.
+
+const PENDING_KEY_PREFIX = 'vocalCalc:settingsPending:'
+
+/**
+ * The outbox key of one choice.
+ * @param {object} row A {month, kind, key} row.
+ * @returns {string} "kind|month|key".
+ */
+export function pendingChoiceKey({ kind, month, key }) {
+  return `${kind}|${month}|${key}`
+}
+
+/**
+ * Remembers the server version this browser last saw.
+ * @param {string} email The signed-in user's email, hashed into the key.
+ * @param {number} version The server version.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<void>}
+ */
+export async function rememberSettingsVersion(email, version, storage = globalThis.localStorage, doc) {
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => advanceBase(all, version, doc))
+}
+
+/**
+ * Moves the record's remembered server copy forward, never back.
+ * @param {object} all The pending record.
+ * @param {number} version The server version.
+ * @param {object} [doc] Its settings document.
+ * @returns {void}
+ */
+function advanceBase(all, version, doc) {
+  if ((all.version ?? -1) > version) return
+  all.version = version
+  if (doc !== undefined) all.baseDoc = doc
+}
+
+/**
+ * Queues settings saved offline. Later offline saves replace the document but
+ * keep the version the first one was based on.
+ * @param {string} email The signed-in user's email, hashed into the key.
+ * @param {object} doc The full settings.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<void>}
+ */
+export async function queuePendingSettings(email, doc, storage = globalThis.localStorage, base) {
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
+    all.settings = { doc, baseVersion: base?.version ?? all.settings?.baseVersion ?? all.version ?? 0 }
+    const baseDoc = base?.doc ?? all.baseDoc
+    if (baseDoc !== undefined) all.settings.baseDoc = baseDoc
+  })
+}
+
+/**
+ * Replaces the queued settings only if they are still `expected`, so a newer
+ * copy queued by another tab is never overwritten.
+ * @param {string} email The signed-in user's email, hashed into the key.
+ * @param {object} expected loadPending().settings as read.
+ * @param {object} next {doc, baseVersion, baseDoc} to queue instead; its base
+ *   is also remembered as the latest server copy (rememberSettingsVersion).
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<boolean>} Whether it was replaced.
+ */
+export async function replacePendingSettings(email, expected, next, storage = globalThis.localStorage) {
+  let replaced = false
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
+    if (!sameRecord(all.settings, expected)) return
+    all.settings = next
+    advanceBase(all, next.baseVersion, next.baseDoc)
+    replaced = true
+  })
+  return replaced
+}
+
+/**
+ * Queues one choice saved offline.
+ * @param {string} email The signed-in user's email, hashed into the key.
+ * @param {object} row A {month, kind, key, value} row; null value clears.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<void>}
+ */
+export async function queuePendingChoice(email, row, storage = globalThis.localStorage) {
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
+    all.choices = { ...all.choices, [row.operationId ?? pendingChoiceKey(row)]: row }
+  })
+}
+
+/**
+ * What is waiting to be sent.
+ * @param {string} email The signed-in user's email, hashed into the key.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<{settings: ({doc: object, baseVersion: (number|null)}|null), choices: object[]}>}
+ *   The queued settings and choice rows.
+ */
+export async function loadPending(email, storage = globalThis.localStorage) {
+  const all = readRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage)
+  return { settings: all.settings ?? null, choices: Object.values(all.choices ?? {}) }
+}
+
+export async function loadSettingsBase(email, storage = globalThis.localStorage) {
+  const all = readRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage)
+  return { version: all.version ?? 0, doc: all.baseDoc, choiceRevisions: all.choiceRevisions ?? {} }
+}
+
+export async function rememberChoiceRevisions(email, choices, storage = globalThis.localStorage) {
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
+    const revisions = { ...all.choiceRevisions }
+    for (const row of choices) {
+      const key = pendingChoiceKey(row)
+      if ((revisions[key] ?? 0) < row.revision) revisions[key] = row.revision
+    }
+    all.choiceRevisions = revisions
+  })
+}
+
+/**
+ * Removes what was sent, leaving anything queued since (a changed entry stays).
+ * @param {string} email The signed-in user's email, hashed into the key.
+ * @param {{settings: (object|null), choices: object[]}} sent loadPending()
+ *   output that was sent.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<void>}
+ */
+export async function clearPending(email, sent, storage = globalThis.localStorage) {
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
+    if (sent.settings && sameRecord(all.settings, sent.settings)) delete all.settings
+    for (const row of sent.choices) {
+      const k = row.operationId ?? pendingChoiceKey(row)
+      if (all.choices && sameRecord(all.choices[k], row)) delete all.choices[k]
+    }
   })
 }

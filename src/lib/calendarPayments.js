@@ -1,3 +1,4 @@
+import { lessonTotalAgorot } from './invoicePrices.js'
 export const DEFAULT_LESSON_KEYWORDS = ['פיתוח קול']
 export const DEFAULT_PAID_CANCELLATION_PHRASES = ['ביטול בתשלום']
 export const DEFAULT_CANCELLED_KEYWORDS = ['בוטל', 'מבוטל']
@@ -690,9 +691,7 @@ export function calculatePayments(events, config, monthStr) {
 
     // Excludes review items: their price depends on the teacher's answer,
     // which rowPricing.js applies on top of this.
-    const amount = s.count_60 * Number(priceTable['60'])
-      + s.count_45 * Number(priceTable['45'])
-      + s.count_30 * Number(priceTable['30'])
+    const amount = lessonTotalAgorot({ '60': s.count_60, '45': s.count_45, '30': s.count_30 }, priceTable)
     totalAmount += amount
 
     rows.push({
@@ -703,7 +702,7 @@ export function calculatePayments(events, config, monthStr) {
       lessons_60: s.count_60,
       lessons_45: s.count_45,
       lessons_30: s.count_30,
-      amount_due: Math.round(amount * 100) / 100,
+      amount_due: amount / 100,
       review_items: reviewItems[student] ?? [],
       ...(mergedNames[student] ? { merged_names: [...mergedNames[student]] } : {}),
     })
@@ -714,7 +713,7 @@ export function calculatePayments(events, config, monthStr) {
     summary: {
       month: monthStr,
       students: rows.length,
-      total_amount_due: Math.round(totalAmount * 100) / 100,
+      total_amount_due: totalAmount / 100,
     },
   }
 }

@@ -1,9 +1,11 @@
-import { useState } from 'react'
+import { chooseSettingsValue, equalSettingsValue, rebaseSettings } from '../lib/settingsEdits.js'
+import { useState, useEffect, useRef } from 'react'
 import { buildPaymentMessage, DEFAULT_MESSAGE_TEMPLATE } from '../lib/whatsapp.js'
 import { DEFAULT_CANCELLED_KEYWORDS, DEFAULT_PAID_CANCELLATION_PHRASES, DEFAULT_LESSON_KEYWORDS, DEFAULT_MAKEUP_PHRASES, MAKEUP_AUTO_MIN, MAKEUP_AUTO_MAX, currentMonthKey } from '../lib/calendarPayments.js'
 import { TYPES, TYPE_LABEL } from '../lib/priceConstants.js'
 import { buildGrowDescription, fitsInvoiceLimit, MAX_INVOICE_DESCRIPTION } from '../lib/payments.js'
 import { uploadPreviewImage } from '../lib/previewImageClient.js'
+import { downloadBlob } from '../lib/csvExport.js'
 import styles from './SettingsPage.module.css'
 
 const DURATION_LABELS = { '60': '60 min', '45': '45 min', '30': '30 min' }
@@ -37,10 +39,12 @@ function initialList(saved, defaults) {
 /**
  * Settings: default prices, the WhatsApp message and invoice text, the preview
  * photo, and the phrase lists that decide which events count.
- * @param {object} props config, settings, onSave and getAccessToken.
+ * Also where the teacher backs up everything saved for her account.
+ * @param {object} props config, settings, onSave, getAccessToken and
+ *   exportData (returns the backup to download).
  * @returns {import('react').ReactNode} The page.
  */
-export function SettingsPage({ config, settings, onSave, getAccessToken }) {
+export function SettingsPage({ config, settings, onSave, getAccessToken, exportData, onDirtyChange }) {
   const [prices, setPrices] = useState(() => initialPrices(settings, config))
   const [messageTemplate, setMessageTemplate] = useState(
     () => settings?.default_message || DEFAULT_MESSAGE_TEMPLATE
@@ -55,6 +59,14 @@ export function SettingsPage({ config, settings, onSave, getAccessToken }) {
   const [imageUploading, setImageUploading] = useState(false)
   const [imageError, setImageError] = useState('')
   const [saved, setSaved] = useState(false)
+  const [saveError, setSaveError] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const submitting = useRef(false)
+  const visibleDraft = { prices, messageTemplate, invoiceTemplate, previewImage, paidCancelPhrases, keywords, lessonKeywords, makeupPhrases }
+  const [submitted, setSubmitted] = useState(visibleDraft)
+  const base = useRef(settings)
+  const dirty = !equalSettingsValue(visibleDraft, submitted)
+  useEffect(() => { onDirtyChange?.(dirty) }, [dirty, onDirtyChange])
 
   const handlePrice = (type, duration, value) => {
     setPrices(prev => ({
@@ -96,6 +108,7 @@ export function SettingsPage({ config, settings, onSave, getAccessToken }) {
   }
 
   const handleSave = async () => {
+    if (submitting.current) return
     const invoice = invoiceTemplate.trim()
     if (invoice && !fitsInvoiceLimit(SAMPLE_STUDENT, invoice, SAMPLE_LESSON_COUNT)) {
       setInvoiceTooLong(true)
@@ -109,19 +122,62 @@ export function SettingsPage({ config, settings, onSave, getAccessToken }) {
         cleaned[type][d] = isNaN(v) ? config?.prices?.[type]?.[d] : v
       }
     }
-    await onSave({
-      ...settings,
-      default_prices: cleaned,
-      default_message: messageTemplate,
-      default_invoice_description: invoice,
-      preview_image: previewImage,
-      paid_cancellation_phrases: paidCancelPhrases,
-      cancelled_keywords: keywords,
-      lesson_keywords: lessonKeywords,
-      makeup_phrases: makeupPhrases,
-    })
-    setSaved(true)
+    const fields = {
+      prices: ['default_prices', cleaned],
+      messageTemplate: ['default_message', messageTemplate],
+      invoiceTemplate: ['default_invoice_description', invoice],
+      previewImage: ['preview_image', previewImage],
+      paidCancelPhrases: ['paid_cancellation_phrases', paidCancelPhrases],
+      keywords: ['cancelled_keywords', keywords],
+      lessonKeywords: ['lesson_keywords', lessonKeywords],
+      makeupPhrases: ['makeup_phrases', makeupPhrases],
+    }
+    const changes = Object.fromEntries(Object.entries(fields)
+      .filter(([field]) => !equalSettingsValue(visibleDraft[field], submitted[field])).map(([, entry]) => entry))
+    const draft = { ...base.current, ...changes }
+    submitting.current = true
+    setSaving(true)
+    setSaveError(null)
+    try {
+      const result = await onSave(draft, { base: base.current, choose: chooseSettingsValue })
+      const savedDoc = result?.doc ?? draft
+      const committed = { ...visibleDraft }
+      const setters = {
+        prices: [setPrices, initialPrices(savedDoc, config)],
+        messageTemplate: [setMessageTemplate, savedDoc.default_message || DEFAULT_MESSAGE_TEMPLATE],
+        invoiceTemplate: [setInvoiceTemplate, savedDoc.default_invoice_description ?? ''],
+        previewImage: [setPreviewImage, savedDoc.preview_image ?? ''],
+        paidCancelPhrases: [setPaidCancelPhrases, initialList(savedDoc.paid_cancellation_phrases, DEFAULT_PAID_CANCELLATION_PHRASES)],
+        keywords: [setKeywords, initialList(savedDoc.cancelled_keywords, config?.cancelled_keywords ?? DEFAULT_CANCELLED_KEYWORDS)],
+        lessonKeywords: [setLessonKeywords, initialList(savedDoc.lesson_keywords, DEFAULT_LESSON_KEYWORDS)],
+        makeupPhrases: [setMakeupPhrases, initialList(savedDoc.makeup_phrases, DEFAULT_MAKEUP_PHRASES)],
+      }
+      for (const [field, [setting]] of Object.entries(fields)) {
+        if (equalSettingsValue(savedDoc[setting], draft[setting])) continue
+        const [set, value] = setters[field]
+        committed[field] = value
+        // Prices merge one by one, so a price saved on another device replaces
+        // the shown one unless the teacher edited that price meanwhile.
+        if (field === 'prices') set(current => rebaseSettings(visibleDraft.prices, value, current, () => true))
+        else set(current => equalSettingsValue(current, visibleDraft[field]) ? value : current)
+      }
+      setSubmitted(committed)
+      base.current = savedDoc
+      setSaved(result?.queued ? 'Saved on this browser. Waiting to sync.' : 'Saved!')
+    } catch (err) {
+      setSaved(false)
+      setSaveError(err?.message || "Couldn't save — please try again.")
+    } finally {
+      submitting.current = false
+      setSaving(false)
+    }
   }
+
+  /** Downloads everything saved for the account as a JSON backup. */
+  const handleExport = () => {
+    downloadBlob(new Blob([JSON.stringify(exportData(), null, 2)], { type: 'application/json' }), `lesson-calculator-settings-${currentMonthKey()}.json`)
+  }
+
 
   const preview = buildPaymentMessage(SAMPLE_STUDENT, 300, currentMonthKey(), messageTemplate, SAMPLE_LESSON_COUNT)
   const invoicePreview = buildGrowDescription(SAMPLE_STUDENT, currentMonthKey(), invoiceTemplate.trim(), SAMPLE_LESSON_COUNT)
@@ -301,8 +357,14 @@ export function SettingsPage({ config, settings, onSave, getAccessToken }) {
       />
 
       <div className={styles.footer}>
-        {saved && <span className={styles.savedMsg}>Saved!</span>}
-        <button className={styles.btnPrimary} onClick={handleSave}>Save settings</button>
+        {saveError && <span className={styles.fieldError} role="alert">{saveError}</span>}
+        {saved && !dirty && !saveError && <span className={styles.savedMsg}>{saved}</span>}
+        <button className={styles.btnPrimary} onClick={handleSave} disabled={saving || imageUploading}>Save settings</button>
+        {exportData && (
+          <button className={styles.resetBtn} onClick={handleExport} title="Prices, contacts, messages, invoice text, merges and this account's per-month choices">
+            Export my settings
+          </button>
+        )}
       </div>
     </div>
   )

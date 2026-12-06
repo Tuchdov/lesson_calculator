@@ -3,12 +3,19 @@ import {
   validateIsraeliPhone,
   formatPhoneForWhatsApp,
   buildPaymentMessage,
+  buildReminderMessage,
   buildWhatsAppUrl,
   renderMessageTemplate,
   applyPaymentLink,
   HEBREW_MONTHS,
   DEFAULT_MESSAGE_TEMPLATE,
 } from '../src/lib/whatsapp.js'
+
+Deno.test('payment links preserve literal dollar replacement patterns in reminders and templates', () => {
+  const link = "https://pay.example/link?q=$&-$$-$`-$'"
+  assertEquals(applyPaymentLink('pay: {link} then {link}', link), `pay: ${link} then ${link}`)
+  assertEquals(buildReminderMessage('Dana', 50, link).split('\n').at(-2), link)
+})
 
 // ── validateIsraeliPhone ──────────────────────────────────────────────────────
 

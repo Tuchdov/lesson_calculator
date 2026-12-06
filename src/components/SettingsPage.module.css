@@ -273,3 +273,5 @@
 .uploadRow .btnPrimary[aria-disabled] { opacity: 0.6; }
 .resetBtn:disabled { opacity: 0.5; cursor: default; }
 .resetBtn:disabled:hover { background: none; }
+
+.footer { flex-wrap: wrap; }
