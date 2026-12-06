@@ -166,7 +166,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   // An existing link that can't be sent must be closed in Grow (Manage
   // payments) before another is prepared; the ledger allows one at a time.
   const linkNeedsClosing = !!request && !linkUsable
-  const saved = !!student && (student.currentVersion !== null ? student.currentAgorot === Math.round(roundedAmount * 100) : row.billing_only)
+  const chargeAgorot = Math.round(roundedAmount * 100)
+  const saved = !!student && (student.currentVersion !== null ? student.currentAgorot === chargeAgorot : row.billing_only)
   const collectionReady = saved && billing?.data?.mode === 'live' && !billing.data.recovery && !billing.loading && !billing.error && !billing.collectionBlocked && !billing.aliasesConflict && !student.hold && !student.pending.length && student.remainingAgorot > 0
   // Mint progress lives in App (prepareStatus), so it survives page switches.
   const busy = batchState === 'loading' || !!billing?.loading || alternativeLinkSaving
@@ -450,17 +451,31 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     setExpandedRow(null)
   }
 
+  // What an entered link is for: the saved balance when there is one, else
+  // this month's charge. A saved link is only offered for this same amount.
+  const alternativeLinkAgorot = student ? student.remainingAgorot : chargeAgorot
+
+  // Unlike editLocked, rows that only carry saved debt (billing_only) can
+  // still get an entered link, so earlier debt can be collected. Otherwise
+  // blocked like ledger links (collectionReady): while nothing is owed, the
+  // balance is unknown or unreliable, doesn't include a charge not yet saved,
+  // or a payment is pending, held or already has an open ledger link.
+  const alternativeLinkBlocked = !!sendBlocked || needsReview || nameConflict || needsDetails || !(alternativeLinkAgorot > 0)
+    || !billing?.data || !!billing.error || !!billing.data.recovery || !!billing.aliasesConflict || !!billing.collectionBlocked
+    || (!!student && (!saved || !!student.hold || student.pending.length > 0 || !!student.request))
+
   const handleSaveAlternativeLink = async () => {
-    if (editLocked || busy || needsReview || nameConflict || needsDetails || !link) return
+    if (alternativeLinkBlocked || busy || !link) return
     const value = alternativeLinkDraft.trim()
     if (!/^https:\/\/pay\.grow\.link\/[A-Za-z0-9~_-]{1,200}$/.test(value)) {
       setAlternativeLinkError('יש להזין קישור תקין מ־https://pay.grow.link/')
       return
     }
+    setAlternativeLinkError('')
     setAlternativeLinkSaving(true)
     onRowStatusChange?.(row.student, 'loading')
     try {
-      await billing.alternativeLink(row, link, value)
+      await billing.alternativeLink(row, link, value, alternativeLinkAgorot)
       setAlternativeLinkDraft('')
     } catch (err) {
       setAlternativeLinkError(err.message ?? 'Failed to save the link. Try again.')
@@ -472,16 +487,15 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
 
   // The entered link saved in this browser, until the payer, phone, invoice
   // text or saved invoice changes or nothing is owed (alternativeLinks.js).
-  const alternativeLinkReady = usableAlternativeLink(billing?.savedAlternativeLink?.(row), link?.inputs, student)
+  const alternativeLinkReady = usableAlternativeLink(billing?.savedAlternativeLink?.(row), link?.inputs, student, alternativeLinkAgorot)
   const alternativeLinkDate = alternativeLinkReady && new Date(alternativeLinkReady.savedAt).toLocaleDateString('he-IL', { day: 'numeric', month: 'numeric' })
 
   // Sends the entered link for what the student owes now: the saved balance
   // when there is one, else this month's charge.
   const handleSendAlternativeLink = () => {
-    if (busy || sendBlocked || needsReview || nameConflict || !alternativeLinkReady) return
-    const amount = student ? student.remainingAgorot / 100 : roundedAmount
+    if (busy || alternativeLinkBlocked || !alternativeLinkReady) return
     const template = details.message || defaultMessage || undefined
-    const msg = buildPaymentMessage(effectiveName, amount, month, template, lessonCount, alternativeLinkReady.link)
+    const msg = buildPaymentMessage(effectiveName, alternativeLinkAgorot / 100, month, template, lessonCount, alternativeLinkReady.link)
     window.open(buildWhatsAppUrl(phone, msg), '_blank', 'noopener')
   }
 
@@ -701,10 +715,10 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
         <td className={styles.center}>
           <span className={styles.owed}>{student ? `₪${formatMoney(student.remainingAgorot)}` : billing?.error ? 'Status unavailable' : COPY.billing.notBilled}</span>
           {student && !saved && <p>Charge differs from saved invoice. Save or adjust it first.</p>}
-          {student && <BillingActions student={student} billing={billing} previewCharge={Math.round(roundedAmount * 100)} contact={{ phone, payer: effectiveName }} />}
+          {student && <BillingActions student={student} billing={billing} previewCharge={chargeAgorot} contact={{ phone, payer: effectiveName }} />}
         </td>
         <td className={styles.waCell}>
-          <button className={styles.alternativeLinkBtn} onClick={() => { setAlternativeLinkDraft(''); setAlternativeLinkError(''); setExpandedRow(alternativeLinkOpen ? null : `alternative:${row.student}`) }} disabled={editLocked || needsDetails || needsReview || nameConflict || busy} title={alternativeLinkReady ? `קישור חלופי שמור מ־${alternativeLinkDate}` : 'הזן קישור Grow חלופי לשליחה ב־WhatsApp'}>{alternativeLinkReady ? 'קישור חלופי ✓' : 'קישור חלופי'}</button>
+          <button className={styles.alternativeLinkBtn} onClick={() => { setAlternativeLinkDraft(''); setAlternativeLinkError(''); setExpandedRow(alternativeLinkOpen ? null : `alternative:${row.student}`) }} disabled={alternativeLinkBlocked || busy} title={alternativeLinkReady ? `קישור חלופי שמור מ־${alternativeLinkDate}` : 'הזן קישור Grow חלופי לשליחה ב־WhatsApp'}>{alternativeLinkReady ? 'קישור חלופי ✓' : 'קישור חלופי'}</button>
           {nameConflict ? (
             <span className={`${styles.waChipMissing} ${styles.waChipStatic}`} title={`${CONFLICT_HINT} Saved as: ${[row.student, ...(row.aliases ?? [])].join(' / ')}`}>
               ⚠️ שני תלמידים?
@@ -741,10 +755,10 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
           <td colSpan={7} className={styles.expandCell}>
             <div className={styles.expandInner}>
               <label className={styles.expandLabel} htmlFor={`alternative-link-${row.student}`}>קישור Grow חלופי:</label>
-              <input id={`alternative-link-${row.student}`} type="url" className={styles.phoneInput} style={{ width: 320 }} placeholder="https://..." value={alternativeLinkDraft} onChange={e => { setAlternativeLinkDraft(e.target.value); setAlternativeLinkError('') }} dir="ltr" />
-              <button className={styles.btnSavePhone} onClick={handleSaveAlternativeLink} disabled={editLocked || busy}>{alternativeLinkSaving ? '…' : 'שמור'}</button>
-              <button className={styles.btnCancelPhone} onClick={() => setExpandedRow(null)}>ביטול</button>
-              {alternativeLinkReady && <button className={styles.waChipReady} onClick={handleSendAlternativeLink} disabled={busy || sendBlocked} title={`נשמר ${alternativeLinkDate}`}>📱 שלח קישור חלופי · {alternativeLinkDate}</button>}
+              <input id={`alternative-link-${row.student}`} type="url" className={styles.phoneInput} style={{ width: 320 }} placeholder="https://..." value={alternativeLinkDraft} onChange={e => { setAlternativeLinkDraft(e.target.value); setAlternativeLinkError('') }} readOnly={alternativeLinkSaving} dir="ltr" />
+              <button className={styles.btnSavePhone} onClick={handleSaveAlternativeLink} disabled={alternativeLinkBlocked || busy}>{alternativeLinkSaving ? '…' : 'שמור'}</button>
+              <button className={styles.btnCancelPhone} onClick={() => setExpandedRow(null)} disabled={alternativeLinkSaving}>ביטול</button>
+              {alternativeLinkReady && <button className={styles.waChipReady} onClick={handleSendAlternativeLink} disabled={busy || alternativeLinkBlocked} title={`נשמר ${alternativeLinkDate}`}>📱 שלח קישור חלופי · {alternativeLinkDate}</button>}
               {alternativeLinkError && <span className={styles.phoneErrorMsg} role="alert">{alternativeLinkError}</span>}
             </div>
           </td>

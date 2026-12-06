@@ -28,6 +28,17 @@ export async function requestPaymentLinks(getAccessToken, items, owner) {
  */
 export async function requestAlternativeLink(getAccessToken, input, owner) {
   const body = await billingRequest(getAccessToken, '/api/create-payment-link', input, { owner })
-  if (typeof body.link !== 'string' || !body.link.startsWith('https://')) throw new Error('Invalid link response')
+  if (!isPublicLink(body.link)) throw new Error('Invalid link response')
   return body.link
+}
+
+// An https link, or http on localhost, which the server only returns for a
+// sandbox BILLING_PUBLIC_ORIGIN (billingRuntime.js publicLinkOrigin).
+function isPublicLink(link) {
+  try {
+    const url = new URL(link)
+    return url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+  } catch {
+    return false
+  }
 }
