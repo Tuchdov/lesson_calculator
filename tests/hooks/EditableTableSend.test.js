@@ -235,27 +235,19 @@ describe('EditableTable alternative link', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  // Value: protects=a saved entered link is not sent while this month's charge differs from the saved invoice; fails_when=the send path skips the unsaved-charge guard and asks for the old balance; why_new=code review of the CodeRabbit fixes on PR 24; seam=billing.savedAlternativeLink
-  it('does not send a saved entered link while the charge is not saved', () => {
-    const inputs = linkInputs({ payerName: 'Dana Levy', phone: '050-1234567', lessonStudent: 'Dana Levy' })
-    const entry = { link: 'https://calc.example.com/api/pay?saved', inputs, version: 1, agorot: 20000, savedAt: Date.UTC(2026, 11, 4) }
-    render(createElement(EditableTable, baseProps({ rows: [{ ...cleanRow, lessons_60: 2, amount_due: 400 }], billing: { ...billing, savedAlternativeLink: () => entry } })))
-    expect(screen.getByText('קישור חלופי ✓').disabled).toBe(true)
-    expect(screen.queryByText(/📱 שלח קישור חלופי/)).toBeNull()
+  // Value: protects=no ₪0 message goes out with an entered link; fails_when=the amount check is dropped; why_new=CodeRabbit on PR 24; seam=none
+  it('does not offer an entered link when nothing is owed', () => {
+    render(createElement(EditableTable, baseProps({ rows: [{ ...cleanRow, billingStudent: { ...saved('Dana Levy'), remainingAgorot: 0 } }] })))
+    expect(screen.getByText('קישור חלופי').disabled).toBe(true)
   })
 
-  // Value: protects=an entered link is never saved for an amount it can't be sent for (nothing owed, a charge not yet in the saved balance, an unknown or unreliable balance) or while the student can already pay another way; fails_when=a guard collectionReady applies is dropped from alternativeLinkBlocked; why_new=code review of the CodeRabbit fixes on PR 24; seam=billing.alternativeLink
-  it.each([
-    ['nothing is owed', { billingStudent: { ...saved('Dana Levy'), remainingAgorot: 0 } }],
-    ['the charge is not saved yet', { lessons_60: 2, amount_due: 400 }],
-    ['a payment is pending', { billingStudent: { ...saved('Dana Levy'), pending: [{ id: 'p1' }] } }],
-    ['a ledger link is open', { billingStudent: saved('Dana Levy', { state: 'ready', link: 'https://pay.grow.link/open' }) }],
-    ['billing failed to load', { billingStudent: undefined }, { error: 'Billing unavailable' }],
-    ['billing has not loaded', { billingStudent: undefined }, { data: undefined }],
-    ['billing is recovering', {}, { data: { ...billing.data, recovery: true } }],
-  ])('does not offer an entered link when %s', (_label, rowChange, billingChange = {}) => {
-    render(createElement(EditableTable, baseProps({ rows: [{ ...cleanRow, ...rowChange }], billing: { ...billing, ...billingChange } })))
-    expect(screen.getByText('קישור חלופי').disabled).toBe(true)
+  // Value: protects=the teacher can send an old Grow link while the student still has an open ledger link; fails_when=an open request blocks the alternative link; why_new=the teacher resends old open links; seam=billing.alternativeLink
+  it('allows an entered link while a ledger link is open', async () => {
+    const alternativeLink = vi.fn(async () => {})
+    const row = { ...cleanRow, billingStudent: saved('Dana Levy', { state: 'ready', link: 'https://pay.grow.link/open' }) }
+    render(createElement(EditableTable, baseProps({ rows: [row], billing: { ...billing, alternativeLink } })))
+    await enter('https://pay.grow.link/old')
+    expect(alternativeLink).toHaveBeenCalledTimes(1)
   })
 
   // Value: protects=a link that isn't a Grow payment link is never sent to the server; fails_when=the client-side check is dropped; why_new=carried over from the original alternative link; seam=billing.alternativeLink

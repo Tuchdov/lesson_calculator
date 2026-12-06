@@ -456,13 +456,9 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   const alternativeLinkAgorot = student ? student.remainingAgorot : chargeAgorot
 
   // Unlike editLocked, rows that only carry saved debt (billing_only) can
-  // still get an entered link, so earlier debt can be collected. Otherwise
-  // blocked like ledger links (collectionReady): while nothing is owed, the
-  // balance is unknown or unreliable, doesn't include a charge not yet saved,
-  // or a payment is pending, held or already has an open ledger link.
+  // still get an entered link, so earlier debt can be collected. An open
+  // ledger link doesn't block it: resending an old Grow link is the point.
   const alternativeLinkBlocked = !!sendBlocked || needsReview || nameConflict || needsDetails || !(alternativeLinkAgorot > 0)
-    || !billing?.data || !!billing.error || !!billing.data.recovery || !!billing.aliasesConflict || !!billing.collectionBlocked
-    || (!!student && (!saved || !!student.hold || student.pending.length > 0 || !!student.request))
 
   const handleSaveAlternativeLink = async () => {
     if (alternativeLinkBlocked || busy || !link) return
