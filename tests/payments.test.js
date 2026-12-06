@@ -25,6 +25,8 @@ import {
   saveReviewResolution,
   saveExcludedStudent,
   loadExcludedStudents,
+  loadLegacyPaymentLinks,
+  removeUnimportableLinks,
 } from '../src/lib/payments.js'
 import { sha256Hex } from '../src/lib/userSettings.js'
 
@@ -179,28 +181,28 @@ Deno.test('loadPaymentLinks: returns empty object when key absent', async () => 
 
 Deno.test('savePaymentLink + loadPaymentLinks: round-trips one entry', async () => {
   const stub = makeStub()
-  await savePaymentLink('user@example.com', '2026-08', 'רחל כהן', 'https://pay.grow.link/abc', 487.5, undefined, stub)
+  await savePaymentLink('user@example.com', '2099-08', 'רחל כהן', 'https://pay.grow.link/abc', 487.5, undefined, stub)
   const links = await loadPaymentLinks('user@example.com', stub)
-  assertEquals(links, { '2026-08:רחל כהן': { link: 'https://pay.grow.link/abc', amount: 487.5 } })
+  assertEquals(links, { '2099-08:רחל כהן': { link: 'https://pay.grow.link/abc', amount: 487.5 } })
 })
 
 Deno.test('savePaymentLink: writing a second link preserves the first (crash-safe batch writes)', async () => {
   const stub = makeStub()
-  await savePaymentLink('user@example.com', '2026-08', 'Alice', 'https://pay.grow.link/a', 300, undefined, stub)
-  await savePaymentLink('user@example.com', '2026-08', 'Bob', 'https://pay.grow.link/b', 450, undefined, stub)
+  await savePaymentLink('user@example.com', '2099-08', 'Alice', 'https://pay.grow.link/a', 300, undefined, stub)
+  await savePaymentLink('user@example.com', '2099-08', 'Bob', 'https://pay.grow.link/b', 450, undefined, stub)
   const links = await loadPaymentLinks('user@example.com', stub)
   assertEquals(Object.keys(links).length, 2)
-  assertEquals(links['2026-08:Alice'].link, 'https://pay.grow.link/a')
-  assertEquals(links['2026-08:Bob'].link, 'https://pay.grow.link/b')
+  assertEquals(links['2099-08:Alice'].link, 'https://pay.grow.link/a')
+  assertEquals(links['2099-08:Bob'].link, 'https://pay.grow.link/b')
 })
 
 Deno.test('savePaymentLink: same student, different months, do not collide', async () => {
   const stub = makeStub()
-  await savePaymentLink('user@example.com', '2026-07', 'Alice', 'https://pay.grow.link/july', 300, undefined, stub)
-  await savePaymentLink('user@example.com', '2026-08', 'Alice', 'https://pay.grow.link/aug', 450, undefined, stub)
+  await savePaymentLink('user@example.com', '2099-07', 'Alice', 'https://pay.grow.link/july', 300, undefined, stub)
+  await savePaymentLink('user@example.com', '2099-08', 'Alice', 'https://pay.grow.link/aug', 450, undefined, stub)
   const links = await loadPaymentLinks('user@example.com', stub)
-  assertEquals(links['2026-07:Alice'].amount, 300)
-  assertEquals(links['2026-08:Alice'].amount, 450)
+  assertEquals(links['2099-07:Alice'].amount, 300)
+  assertEquals(links['2099-08:Alice'].amount, 450)
 })
 
 // Regression guard for a code-review finding: "Prepare all links" fires
@@ -214,12 +216,12 @@ Deno.test('savePaymentLink: concurrent writes to different students do not clobb
   const stub = makeStub()
   const students = Array.from({ length: 10 }, (_, i) => `Student${i}`)
   await Promise.all(students.map((student, i) =>
-    savePaymentLink('user@example.com', '2026-08', student, `https://pay.grow.link/${i}`, 100 + i, undefined, stub)
+    savePaymentLink('user@example.com', '2099-08', student, `https://pay.grow.link/${i}`, 100 + i, undefined, stub)
   ))
   const links = await loadPaymentLinks('user@example.com', stub)
   assertEquals(Object.keys(links).length, students.length)
   for (let i = 0; i < students.length; i++) {
-    assertEquals(links[`2026-08:${students[i]}`], { link: `https://pay.grow.link/${i}`, amount: 100 + i })
+    assertEquals(links[`2099-08:${students[i]}`], { link: `https://pay.grow.link/${i}`, amount: 100 + i })
   }
 })
 
@@ -451,4 +453,138 @@ Deno.test('saveExcludedStudent: stays in its month and false restores', async ()
   assertEquals(invoiceRecord(excluded, '2026-04', { student: 'Bob' }), null)
   await saveExcludedStudent('user@example.com', '2026-03', 'Bob', false, stub)
   assertEquals(await loadExcludedStudents('user@example.com', stub), {})
+})
+
+Deno.test('loadPaymentLinks removes old months and persists the pruning', async () => {
+  const stub = makeStub()
+  const now = new Date()
+  const recent = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  await savePaymentLink('prune@example.com', '2000-01', 'Old', 'https://example.com/old', 1, undefined, stub)
+  await savePaymentLink('prune@example.com', recent, 'Recent', 'https://example.com/new', 2, undefined, stub)
+  const links = await loadPaymentLinks('prune@example.com', stub)
+  assertEquals(Object.keys(links), [`${recent}:Recent`])
+  const key = 'vocalCalc:paymentLinks:' + await sha256Hex('prune@example.com')
+  assertEquals(JSON.parse(stub.getItem(key)), links)
+})
+
+// ── Per-month choices in the database ───────────────────────────────────────
+
+Deno.test('choicesToMaps / mapsToChoices: round-trip every kind, review answers keyed by item', async () => {
+  const { choicesToMaps, mapsToChoices } = await import('../src/lib/payments.js')
+  const rows = [
+    { month: '2026-11', kind: 'amount', key: 'Dana Levy', value: 321.5 },
+    { month: '2026-11', kind: 'lesson', key: 'Dana Levy', value: { 60: 3, 45: 0, 30: 0 } },
+    { month: '2026-10', kind: 'tier', key: 'Omer Paz', value: 'regular' },
+    { month: '2026-11', kind: 'review', key: 'Dana Levy:e1', value: { mode: 'free' } },
+    { month: '2026-11', kind: 'excluded', key: 'Gil', value: true },
+  ]
+  const maps = choicesToMaps(rows)
+  assertEquals(maps.amount, { '2026-11:Dana Levy': 321.5 })
+  assertEquals(maps.review, { '2026-11:Dana Levy:e1': { mode: 'free' } })
+  assertEquals(mapsToChoices(maps).sort((a, b) => a.kind.localeCompare(b.kind)), [...rows].sort((a, b) => a.kind.localeCompare(b.kind)))
+})
+
+Deno.test('mapsToChoices: skips keys without a month and cleared entries', async () => {
+  const { mapsToChoices } = await import('../src/lib/payments.js')
+  assertEquals(mapsToChoices({ amount: { 'Dana Levy': 100, '2026-13:Dana': 1, '2026-11:Gil': null, '2026-11:Noa': 0 } }), [
+    { month: '2026-11', kind: 'amount', key: 'Noa', value: 0 },
+  ])
+})
+
+Deno.test('cacheChoices replaces this browser copy, which loadLocalChoices reads back', async () => {
+  const { cacheChoices, loadLocalChoices, saveAmountOverride } = await import('../src/lib/payments.js')
+  const stub = makeStub()
+  await saveAmountOverride('user@example.com', '2026-01', 'Old', 50, stub)
+  await cacheChoices('user@example.com', { amount: { '2026-11:Dana Levy': 300 }, excluded: { '2026-11:Gil': true } }, stub)
+  const maps = await loadLocalChoices('user@example.com', stub)
+  assertEquals(maps.amount, { '2026-11:Dana Levy': 300 })
+  assertEquals(maps.excluded, { '2026-11:Gil': true })
+  assertEquals(maps.review, {})
+})
+
+Deno.test('saveChoice: sends to the server when synced, else queues it, and saves the local store', async () => {
+  const { saveChoice, loadPending, loadReviewResolutions, loadExcludedStudents } = await import('../src/lib/payments.js')
+  const stub = makeStub()
+  const sent = []
+  await saveChoice('user@example.com', { kind: 'review', month: '2026-11', key: 'Dana:e1', value: { mode: 'free' } }, async row => { sent.push(row) }, stub)
+  assertEquals(sent, [{ month: '2026-11', kind: 'review', key: 'Dana:e1', value: { mode: 'free' } }])
+  assertEquals(await loadReviewResolutions('user@example.com', stub), { '2026-11:Dana:e1': { mode: 'free' } })
+  assertEquals((await loadPending('user@example.com', stub)).choices, [])
+
+  // Offline: queued, and bringing a student back is a clear, not `false`.
+  await saveChoice('user@example.com', { kind: 'excluded', month: '2026-11', key: 'Gil', value: false }, null, stub)
+  assertEquals((await loadPending('user@example.com', stub)).choices, [{ month: '2026-11', kind: 'excluded', key: 'Gil', value: null }])
+  assertEquals(await loadExcludedStudents('user@example.com', stub), {})
+})
+
+Deno.test('a failed server save leaves the local store unchanged', async () => {
+  const { saveChoice, loadAmountOverrides } = await import('../src/lib/payments.js')
+  const stub = makeStub()
+  const refused = saveChoice('user@example.com', { kind: 'amount', month: '2026-11', key: 'Dana', value: 100 }, async () => { throw new Error('refused') }, stub)
+  await refused.then(() => { throw new Error('should fail') }, err => assertEquals(err.message, 'refused'))
+  assertEquals(await loadAmountOverrides('user@example.com', stub), {})
+})
+
+Deno.test('outbox: offline settings keep the version they were based on; clearing leaves newer entries', async () => {
+  const { rememberSettingsVersion, queuePendingSettings, queuePendingChoice, loadPending, clearPending } = await import('../src/lib/payments.js')
+  const stub = makeStub()
+  await rememberSettingsVersion('user@example.com', 3, stub)
+  await queuePendingSettings('user@example.com', { default_message: 'a' }, stub)
+  await rememberSettingsVersion('user@example.com', 7, stub)
+  await queuePendingSettings('user@example.com', { default_message: 'b' }, stub)
+  await queuePendingChoice('user@example.com', { month: '2026-11', kind: 'amount', key: 'Dana', value: 1 }, stub)
+  const sent = await loadPending('user@example.com', stub)
+  assertEquals(sent.settings, { doc: { default_message: 'b' }, baseVersion: 3 })
+
+  await queuePendingChoice('user@example.com', { month: '2026-11', kind: 'amount', key: 'Dana', value: 2 }, stub)
+  await clearPending('user@example.com', sent, stub)
+  assertEquals(await loadPending('user@example.com', stub), { settings: null, choices: [{ month: '2026-11', kind: 'amount', key: 'Dana', value: 2 }] })
+})
+
+Deno.test('offline settings without a remembered version are based on the empty account', async () => {
+  const { queuePendingSettings, rememberSettingsVersion, loadPending } = await import('../src/lib/payments.js')
+  const stub = makeStub()
+  await queuePendingSettings('user@example.com', { default_message: 'offline' }, stub)
+  assertEquals((await loadPending('user@example.com', stub)).settings.baseVersion, 0)
+  await rememberSettingsVersion('user@example.com', 4, stub)
+  await queuePendingSettings('user@example.com', { default_message: 'edited again' }, stub)
+  assertEquals((await loadPending('user@example.com', stub)).settings.baseVersion, 0)
+})
+
+Deno.test('saveChoice returns a committed server choice when the cache is full or blocked', async () => {
+  const { saveChoice, loadAmountOverrides } = await import('../src/lib/payments.js')
+  for (const blocked of [false, true]) {
+    const stub = makeStub()
+    await saveAmountOverride('user@example.com', '2026-11', 'Dana', 20, stub)
+    await saveAmountOverride('user@example.com', '2026-11', 'Noa', 30, stub)
+    const storage = {
+      getItem: key => { if (blocked) throw new Error('blocked'); return stub.getItem(key) },
+      setItem: () => { throw new Error('quota') },
+    }
+    const sent = []
+    const choice = { kind: 'amount', month: '2026-11', key: 'Dana', value: 100 }
+    const saved = await saveChoice('user@example.com', choice, async row => { sent.push(row) }, storage)
+    assertEquals(saved['2026-11:Dana'], 100)
+    if (!blocked) assertEquals(saved['2026-11:Noa'], 30)
+    assertEquals(sent, [choice])
+    const cleared = await saveChoice('user@example.com', { ...choice, value: null }, async () => {}, storage)
+    assertEquals(Object.hasOwn(cleared, '2026-11:Dana'), false)
+    assertEquals((await loadAmountOverrides('user@example.com', stub))['2026-11:Dana'], 20)
+    // Offline writes still fail when neither the outbox nor cache can persist.
+    await saveChoice('user@example.com', choice, null, storage).then(
+      () => { throw new Error('should fail offline') },
+      err => assertEquals(err.message, blocked ? 'blocked' : 'quota'),
+    )
+  }
+})
+
+Deno.test('removeUnimportableLinks: removes corrupt entries by value and keeps changed ones', async () => {
+  const stub = makeStub()
+  const corrupt = { link: ['not', 'a', 'url'], amount: {} }
+  await savePaymentLink('user@example.com', '2099-08', 'Alice', 'https://pay.grow.link/a', 300, undefined, stub)
+  const key = 'vocalCalc:paymentLinks:' + await sha256Hex('user@example.com')
+  const all = JSON.parse(stub.getItem(key))
+  stub.setItem(key, JSON.stringify({ ...all, '2099-07:Bob': corrupt, '2099-06:Bob': { link: 'http://old', amount: 1 } }))
+  await removeUnimportableLinks('user@example.com', { '2099-07:Bob': JSON.parse(JSON.stringify(corrupt)), '2099-06:Bob': { link: 'http://old', amount: 2 } }, stub)
+  assertEquals(Object.keys(await loadLegacyPaymentLinks('user@example.com', stub)).sort(), ['2099-06:Bob', '2099-08:Alice'])
 })

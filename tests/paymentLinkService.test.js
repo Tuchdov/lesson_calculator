@@ -27,7 +27,7 @@ function tokeninfoOk(overrides = {}) {
     json: async () => ({
       email: ALLOWED_EMAIL,
       aud: CLIENT_ID,
-      expires_in: '3599',
+      email_verified: 'true', expires_in: '3599',
       ...overrides,
     }),
   }

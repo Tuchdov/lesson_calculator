@@ -1,0 +1,15 @@
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.overdue { background: var(--md-red-tonal); color: var(--md-red); }
+.waiting { background: var(--md-amber-tonal); color: var(--md-amber); }
+.check { background: var(--md-surface); color: var(--md-amber); box-shadow: inset 0 0 0 1px var(--md-amber); }
+.paid { background: var(--md-green-tonal); color: var(--md-green); }
+.not_billed { background: var(--md-hover); color: var(--md-text-muted); }

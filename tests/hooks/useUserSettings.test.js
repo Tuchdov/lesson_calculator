@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useUserSettings } from '../../src/hooks/useUserSettings.js'
 import { loadUserSettings, saveUserSettings } from '../../src/lib/userSettings.js'
@@ -13,7 +13,7 @@ vi.mock('../../src/lib/userSettings.js', async importOriginal => ({
 
 const defaults = {
   custom_prices: {}, customer_details: {}, default_prices: {}, default_message: '', default_invoice_description: '', preview_image: '',
-  paid_cancellation_phrases: null, cancelled_keywords: null, lesson_keywords: null, makeup_phrases: null, student_merges: {},
+  paid_cancellation_phrases: null, cancelled_keywords: null, lesson_keywords: null, makeup_phrases: null, student_merges: {}, price_review: null,
 }
 const saved = { ...defaults, default_message: 'Hello {student}' }
 const next = { ...defaults, default_message: 'New message', cancelled_keywords: [] }
@@ -145,7 +145,7 @@ describe('useUserSettings', () => {
 
     let saving
     act(() => { saving = result.current.saveSettings(next) })
-    expect(saveUserSettings).toHaveBeenCalledWith('alice@example.com', next)
+    await waitFor(() => expect(saveUserSettings).toHaveBeenCalledWith('alice@example.com', next))
     expect(result.current.settings).toEqual(saved)
     await act(async () => {
       save.resolve()

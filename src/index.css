@@ -11,9 +11,9 @@
   --md-text-hint:   #9aa0a6;
   --md-border:      #dadce0;
   --md-hover:       #f1f3f4;
-  --md-green:       #188038;
+  --md-green:       #137333;
   --md-green-tonal: #e6f4ea;
-  --md-amber:       #e37400;
+  --md-amber:       #a35c00;
   --md-amber-tonal: #fef3e2;
   --md-red:         #c5221f;
   --md-red-tonal:   #fce8e6;
@@ -37,7 +37,15 @@ body {
   color: var(--md-text);
   background: var(--md-bg);
   -webkit-font-smoothing: antialiased;
+  accent-color: var(--md-blue);
 }
+
+::selection { background: var(--md-blue-tonal); }
+
+/* Amounts line up in columns. */
+td, input[type="number"] { font-variant-numeric: tabular-nums; }
+
+:focus-visible { outline: 2px solid var(--md-blue); outline-offset: 2px; }
 
 #root {
   display: flex;

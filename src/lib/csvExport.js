@@ -39,6 +39,18 @@ export function safeTotalsCsvBytes(rows) {
 }
 
 /**
+ * The CSV export of saved balances and payment status, formula-safe, with a
+ * BOM so Excel reads Hebrew. `status` carries the calculator's review flags.
+ * @param {object[]} rows Rows with the saved charge, balances and status.
+ * @returns {Uint8Array} UTF-8 bytes.
+ */
+export function safeBillingCsvBytes(rows) {
+  const fields = ['student', 'student_type', 'lessons_60', 'lessons_45', 'lessons_30', 'current_charge', 'prior_balance', 'paid', 'amount_due', 'payment_status', 'status']
+  const lines = rows.map(row => fields.map(field => csvCell(escapeCsvFormula(row[field] ?? ''))).join(','))
+  return new TextEncoder().encode('\uFEFF' + [fields.join(','), ...lines].join('\r\n'))
+}
+
+/**
  * One CSV cell, quoted when it holds a comma, quote or line break.
  * @param {*} value A cell value.
  * @returns {string} The cell text.
@@ -49,4 +61,23 @@ function csvCell(value) {
     return '"' + str.replace(/"/g, '""') + '"'
   }
   return str
+}
+
+/**
+ * Downloads a file the page built. The link is attached while it is clicked
+ * and the object URL revoked a moment later, since some browsers cancel a
+ * download whose URL is revoked in the same tick.
+ * @param {Blob} blob The file's contents.
+ * @param {string} filename The name to save it under.
+ * @returns {void}
+ */
+export function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
 }

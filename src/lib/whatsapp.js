@@ -1,3 +1,5 @@
+import { REMINDER_TEMPLATE } from './copy.js'
+
 export const HEBREW_MONTHS = {
   1: 'ינואר', 2: 'פברואר', 3: 'מרץ', 4: 'אפריל',
   5: 'מאי', 6: 'יוני', 7: 'יולי', 8: 'אוגוסט',
@@ -59,7 +61,7 @@ export function renderMessageTemplate(template, { payerName, amount, monthName, 
  */
 export function applyPaymentLink(message, link) {
   if (!link) return message
-  if (message.includes('{link}')) return message.replaceAll('{link}', link)
+  if (message.includes('{link}')) return message.replaceAll('{link}', () => link)
   if (message.includes(LEGACY_LINK_PLACEHOLDER)) return message.split(LEGACY_LINK_PLACEHOLDER).join(link)
   return `${message}\n${link}`
 }
@@ -103,4 +105,17 @@ export function buildPaymentMessage(payerName, amount, monthStr, template = DEFA
  */
 export function buildWhatsAppUrl(phone, message) {
   return `https://wa.me/${formatPhoneForWhatsApp(phone)}?text=${encodeURIComponent(message)}`
+}
+
+/**
+ * A short, neutral reminder of what a student still owes, with the payment
+ * link when one is ready. The teacher edits and sends it in WhatsApp herself.
+ * @param {string} payerName Who the message greets.
+ * @param {number} amount Amount still owed, in shekels.
+ * @param {string} [link] The payment link.
+ * @returns {string} The message.
+ */
+export function buildReminderMessage(payerName, amount, link) {
+  const rendered = renderMessageTemplate(REMINDER_TEMPLATE, { payerName, amount })
+  return link ? rendered.replaceAll('{link}', () => link) : rendered.replace(/\n?\{link\}/g, '')
 }
