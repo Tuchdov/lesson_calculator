@@ -46,7 +46,7 @@ test('billing and settings accept newer schemas and refuse missing required migr
   await db.execute("INSERT INTO schema_migrations(version,checksum) VALUES(999,'future-addition')")
   assert.ok((await storageRuntime()).settings)
   assert.ok((await runtime()).repository)
-  await db.execute('DELETE FROM schema_migrations WHERE version=4')
+  await db.execute('DELETE FROM schema_migrations WHERE version=10')
   await assert.rejects(storageRuntime(), err => err.status === 503)
   await assert.rejects(runtime(), err => err.status === 503)
 })

@@ -463,3 +463,78 @@ it('loads the newer review when the acknowledged one changed', async () => {
   expect(error.message).toMatch(/changed/)
   expect(result.current.priceReview).toEqual(newer)
 })
+
+it.each([[false, false], [true, false], [false, true], [true, true]])('preserves queued edits across price acknowledgement (conflict: %s, legacy base: %s)', async (conflict, legacy) => {
+  const review = { changes: [{ path: ['custom_prices', 'Dana', '60'], from: 100.125, to: 100.13 }], reviewed: false }
+  const initial = { ...savedDoc, price_review: review }
+  loadRemote.mockResolvedValue({ settings: { doc: initial, version: 2 }, choices: [] })
+  const hook = await synced()
+  saveRemoteSettings.mockRejectedValueOnce(new Error('offline'))
+  await act(() => hook.result.current.saveSettings(s => ({ ...s, default_message: 'queued message' })))
+  if (legacy) {
+    const key = 'vocalCalc:settingsPending:' + await sha256Hex(email)
+    const stored = JSON.parse(localStorage.getItem(key))
+    delete stored.settings.baseDoc
+    localStorage.setItem(key, JSON.stringify(stored))
+  }
+  const nextReview = conflict ? { ...review, changes: [] } : null
+  const returned = { doc: { ...initial, default_message: 'remote edit', default_invoice_description: 'from another device', price_review: nextReview }, version: 3 }
+  if (conflict) acknowledgeRemotePriceReview.mockRejectedValueOnce(Object.assign(new Error('Review changed'), { status: 409, body: { current: returned } }))
+  else acknowledgeRemotePriceReview.mockResolvedValueOnce(returned)
+  let failure
+  await act(async () => { failure = await hook.result.current.acknowledgePrices().catch(e => e) })
+  expect(failure?.status).toBe(conflict ? 409 : undefined)
+  expect(hook.result.current.settings).toEqual(expect.objectContaining({ default_message: 'queued message', default_invoice_description: legacy ? '' : 'from another device', price_review: nextReview }))
+  expect((await loadUserSettings(email)).default_message).toBe('queued message')
+  const pending = (await loadPending(email)).settings
+  expect(pending.baseVersion).toBe(3)
+  expect(pending.baseDoc).toEqual(returned.doc)
+  expect(pending.doc.default_message).toBe('queued message')
+  await act(() => hook.result.current.saveSettings(s => ({ ...s, preview_image: 'second edit' })))
+  expect(saveRemoteSettings).toHaveBeenCalledTimes(1)
+  expect((await loadPending(email)).settings.doc).toEqual(expect.objectContaining({ default_message: 'queued message', preview_image: 'second edit' }))
+  hook.unmount()
+  loadRemote.mockRejectedValue(new Error('offline'))
+  const reloaded = await synced()
+  expect(reloaded.result.current.settings).toEqual(expect.objectContaining({ default_message: 'queued message', preview_image: 'second edit', price_review: nextReview }))
+})
+
+it('leaves queued edits intact if acknowledgement reconciliation cannot persist', async () => {
+  const review = { changes: [], reviewed: false }
+  loadRemote.mockResolvedValue({ settings: { doc: { ...savedDoc, price_review: review }, version: 2 }, choices: [] })
+  const { result } = await synced()
+  saveRemoteSettings.mockRejectedValueOnce(new Error('offline'))
+  await act(() => result.current.saveSettings(s => ({ ...s, default_message: 'keep me' })))
+  const pending = await loadPending(email)
+  const setItem = Storage.prototype.setItem
+  const denied = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (key, value) {
+    if (key.startsWith('vocalCalc:settingsPending:')) throw new Error('storage denied')
+    return setItem.call(this, key, value)
+  })
+  acknowledgeRemotePriceReview.mockResolvedValueOnce({ doc: savedDoc, version: 3 })
+  let failure
+  try {
+    await act(async () => { failure = await result.current.acknowledgePrices().catch(e => e) })
+    expect(failure).toBeTruthy()
+    expect(result.current.settings.default_message).toBe('keep me')
+    expect(await loadPending(email)).toEqual(pending)
+    expect((await loadUserSettings(email)).default_message).toBe('keep me')
+  } finally { denied.mockRestore() }
+})
+
+it('ignores a price acknowledgement that completes after switching accounts', async () => {
+  const review = { changes: [], reviewed: false }
+  loadRemote.mockResolvedValue({ settings: { doc: { ...savedDoc, price_review: review }, version: 2 }, choices: [] })
+  const hook = renderHook(({ owner }) => useUserSettings(owner, token), { initialProps: { owner: email } })
+  await waitFor(() => expect(hook.result.current.isReady).toBe(true))
+  let finish
+  acknowledgeRemotePriceReview.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  let acknowledgment
+  act(() => { acknowledgment = hook.result.current.acknowledgePrices() })
+  await waitFor(() => expect(finish).toBeTruthy())
+  loadRemote.mockResolvedValue({ settings: { doc: { ...savedDoc, default_message: 'other account' }, version: 1 }, choices: [] })
+  hook.rerender({ owner: 'other@example.com' })
+  await waitFor(() => expect(hook.result.current.settings.default_message).toBe('other account'))
+  await act(async () => { finish({ doc: savedDoc, version: 3 }); await acknowledgment })
+  expect(hook.result.current.settings.default_message).toBe('other account')
+})

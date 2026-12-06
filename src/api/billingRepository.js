@@ -608,10 +608,17 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
           if (result.evidence !== evidence) fail('This result was already reviewed with different evidence.')
           return
         }
-      } else if (['completed', 'cancelled'].includes(r.state)) {
+      } else {
+        const closure = await one(tx, 'SELECT evidence FROM payment_request_closures WHERE request_id=? AND revision=?', [r.id, input.revision])
+        if (closure) {
+          if (closure.evidence !== evidence) fail('This closure was already recorded with different evidence.')
+          return
+        }
+      }
+      if (input.resultId === undefined && ['completed', 'cancelled'].includes(r.state)) {
         if (r.state === 'cancelled' && r.resolution !== evidence) fail('This request was already closed with different evidence.')
         return
-      } else if (r.resolution != null && await one(tx, 'SELECT id FROM payment_request_results WHERE request_id=? AND reviewed_at IS NULL LIMIT 1', [r.id])) {
+      } else if (input.resultId === undefined && r.resolution != null && await one(tx, 'SELECT id FROM payment_request_results WHERE request_id=? AND reviewed_at IS NULL LIMIT 1', [r.id])) {
         // Reopened after a close with a new process: that process is closed
         // by its result ID. Without one, this is only a replay of the earlier
         // close (an old tab's retry), which must not review the new process.
@@ -624,6 +631,8 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       const reviewId = input.resultId ?? results[0]?.id
       if (reviewId !== undefined) {
         await tx.execute({ sql: 'UPDATE payment_request_results SET evidence=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?', args: [evidence, owner, reviewId] })
+      } else {
+        await tx.execute({ sql: 'INSERT INTO payment_request_closures(request_id,revision,evidence,reviewed_by) VALUES(?,?,?,?)', args: [r.id, input.revision, evidence, owner] })
       }
       if (results.length <= 1) {
         // A paid request reopened for a stray process stays completed. A

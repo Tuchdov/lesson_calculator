@@ -169,8 +169,20 @@ test('a reopened request with every process already reviewed can still be closed
   // A shared process reopens it without adding a result of its own.
   await db.execute({ sql: "UPDATE payment_requests SET state='needs_review' WHERE id=?", args: [request.id] })
   s = (await repo.getBilling(owner, '2026-08')).students[0]
-  await repo.closeRequest(owner, { requestId: request.id, revision: s.revision, month: '2026-08', evidence: 'Shared process reconciled in Grow', providerClosed: true, dispatchSettled: true })
-  assert.equal((await one(db, 'SELECT state FROM payment_requests WHERE id=?', [request.id])).state, 'cancelled')
+  const closure = { requestId: request.id, revision: s.revision, month: '2026-08', evidence: 'Shared process reconciled in Grow', providerClosed: true, dispatchSettled: true }
+  const closed = await repo.closeRequest(owner, closure)
+  assert.deepEqual(await repo.closeRequest(owner, closure), closed)
+  const history = await one(db, 'SELECT * FROM payment_request_closures WHERE request_id=?', [request.id])
+  assert.equal(history.evidence, closure.evidence)
+  assert.equal(history.reviewed_by, owner)
+  assert.ok(history.reviewed_at)
+  await assert.rejects(repo.closeRequest(owner, { ...closure, evidence: 'Different closure evidence' }), /different evidence/)
+  // Replaying the recorded closure must not clear a later unexpected result.
+  await repo.completeRequest(request.id, { ...result, processId: 'later-stray', link: 'https://pay.example/stray' })
+  const reopened = await repo.getBilling(owner, '2026-08')
+  assert.deepEqual(await repo.closeRequest(owner, closure), reopened)
+  assert.ok(reopened.students[0].hold)
+  assert.equal((await one(db, 'SELECT resolution FROM payment_requests WHERE id=?', [request.id])).resolution, 'Closed the link in Grow')
 })
 
 test('a price review imported in one browser blocks invoices from any browser until acknowledged', async t => {

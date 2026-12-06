@@ -180,19 +180,22 @@ export function useUserSettings(userEmail, getAccessToken) {
    * Shows a saved copy and caches it in this browser.
    * @param {string} email The account it belongs to.
    * @param {{doc: object, version: number}} saved The server copy.
+   * @param {object|null} [pendingDoc] Persisted edits to keep visible while queued.
    * @returns {object} The settings shown.
    */
-  const adopt = useCallback((email, saved) => {
+  const adopt = useCallback((email, saved, pendingDoc = null) => {
     if (snapshots.current && saved.version < snapshots.current.version) return latest.current
     const normalized = normalizeLegacyPrices(saved.doc)
     const next = { ...DEFAULT_SETTINGS, ...normalized.doc }
     snapshots.current = saved
     knownBase.current = { ...saved, doc: settingsDoc(next) }
-    version.current = saved.version
-    show(next)
-    saveUserSettings(email, next).catch(() => {})
+    // Acknowledgements may advance the server base while edits remain queued.
+    const visible = pendingDoc ?? next
+    version.current = pendingDoc ? null : saved.version
+    show(visible)
+    saveUserSettings(email, visible).catch(() => {})
     rememberSettingsVersion(email, saved.version, undefined, settingsDoc(next)).catch(() => {})
-    return next
+    return visible
   }, [show])
 
   /**
@@ -602,11 +605,24 @@ export function useUserSettings(userEmail, getAccessToken) {
       // Only this action clears the review; ordinary saves can't. It bumps
       // the version, so it waits its turn with this browser's saves.
       const run = saveQueue.current.then(async () => {
+        if (session.current !== active) return
+        const reconcile = async saved => {
+          const pending = await loadPending(userEmail)
+          if (session.current !== active) return
+          if (!pending.settings) return adopt(userEmail, saved)
+          const merged = pending.settings.baseDoc
+            ? rebaseSettings(pending.settings.baseDoc, saved.doc, pending.settings.doc, () => true)
+            : { ...pending.settings.doc }
+          merged.price_review = saved.doc.price_review ?? null
+          // Persist first: a failed write must leave the visible edits intact.
+          await queuePendingSettings(userEmail, merged, undefined, saved)
+          if (session.current === active) adopt(userEmail, saved, { ...DEFAULT_SETTINGS, ...merged })
+        }
         try {
           const saved = await acknowledgeRemotePriceReview(tokenRef.current, userEmail, accountReview)
-          if (session.current === active) adopt(userEmail, saved)
+          if (session.current === active) await reconcile(saved)
         } catch (err) {
-          if (session.current === active && err.status === 409 && err.body?.current) adopt(userEmail, err.body.current)
+          if (session.current === active && err.status === 409 && err.body?.current) await reconcile(err.body.current)
           throw err
         }
       })
