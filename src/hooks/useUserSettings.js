@@ -659,8 +659,10 @@ export function useUserSettings(userEmail, getAccessToken) {
               // Offline saves queue against knownBase, so it must match the
               // moved edit's base even if a newer copy was shown meanwhile.
               knownBase.current = { ...saved, doc: baseDoc }
-              if (!snapshots.current || saved.version > snapshots.current.version) snapshots.current = saved
-              await saveUserSettings(userEmail, { ...DEFAULT_SETTINGS, ...doc }).catch(() => {})
+              if (!snapshots.current || saved.version >= snapshots.current.version) {
+                snapshots.current = saved
+                await saveUserSettings(userEmail, { ...DEFAULT_SETTINGS, ...doc }).catch(() => {})
+              }
             } else {
               // Another tab queued a newer copy (or sent it): show that one.
               // Unreadable storage proves nothing, so keep showing this one.
@@ -673,9 +675,12 @@ export function useUserSettings(userEmail, getAccessToken) {
               return
             }
           }
-          version.current = null
-          setAcknowledgedSettings(saved)
-          show({ ...DEFAULT_SETTINGS, ...queued.doc })
+          // A newer snapshot may have been adopted while reconciling the outbox.
+          if (!snapshots.current || saved.version >= snapshots.current.version) {
+            version.current = null
+            setAcknowledgedSettings(saved)
+            show({ ...DEFAULT_SETTINGS, ...queued.doc })
+          }
           // Send the queued edit now rather than waiting to come back online.
           retrySync()
         }

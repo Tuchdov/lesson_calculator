@@ -4,6 +4,7 @@ import { useUserSettings, STALE_SAVE_MESSAGE, SYNC_TIMEOUT_MS } from '../../src/
 import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice, acknowledgeRemotePriceReview } from '../../src/lib/settingsClient.js'
 import { DEFAULT_SETTINGS, saveUserSettings, loadUserSettings, sha256Hex } from '../../src/lib/userSettings.js'
 import { saveAmountOverride, saveExcludedStudent, saveChoice, loadPending, queuePendingSettings, queuePendingChoice, clearPending, rememberSettingsVersion } from '../../src/lib/payments.js'
+import { deferred } from './deferred.js'
 
 vi.mock('../../src/lib/payments.js', async importOriginal => {
   const original = await importOriginal()
@@ -480,6 +481,43 @@ it('loads the newer review when the acknowledged one changed', async () => {
   expect(error.message).toMatch(/changed/)
   expect(result.current.priceReview).toEqual(newer)
   await waitFor(async () => expect((await loadUserSettings(email)).price_review).toEqual(newer))
+})
+
+it('keeps a newer adopted review while reconciling a queued edit from an older acknowledgement', async () => {
+  const review = { changes: [], reviewed: false }
+  const initial = { ...savedDoc, price_review: review }
+  const newerReview = { changes: [{ path: ['custom_prices', 'Dana', '60'], from: 100.125, to: 100.13 }], reviewed: false }
+  const newer = { doc: { ...savedDoc, custom_prices: { Dana: { 60: 100.13 } }, price_review: newerReview }, version: 4 }
+  loadRemote.mockResolvedValueOnce({ settings: { doc: initial, version: 2 }, choices: [] })
+  const { result } = await synced()
+  const acknowledgement = deferred()
+  acknowledgeRemotePriceReview.mockReturnValueOnce(acknowledgement.promise)
+  let run
+  act(() => { run = result.current.acknowledgePrices() })
+  await waitFor(() => expect(acknowledgeRemotePriceReview).toHaveBeenCalled())
+
+  await queuePendingSettings(email, { ...initial, default_message: 'queued edit' }, undefined, { version: 2, doc: initial })
+  setRemoteChoice.mockImplementationOnce(async (_t, _o, choice) => ({
+    operationId: choice.operationId, saved: true, choices: [], settings: newer,
+  }))
+  await act(() => result.current.saveInvoiceChoice({ month: '2026-11', kind: 'amount', key: 'Dana', value: 100 }))
+  expect(result.current.priceReview).toEqual(newerReview)
+  await waitFor(async () => expect((await loadUserSettings(email)).price_review).toEqual(newerReview))
+
+  const retry = deferred()
+  loadRemote.mockReturnValueOnce(retry.promise)
+  await act(async () => {
+    acknowledgement.resolve({ doc: savedDoc, version: 3, cleared: true })
+    await run
+  })
+  expect(result.current.priceReview).toEqual(newerReview)
+  expect(result.current.settings).toEqual(newer.doc)
+  expect((await loadUserSettings(email)).price_review).toEqual(newerReview)
+  expect((await loadPending(email)).settings).toMatchObject({ baseVersion: 3, doc: { default_message: 'queued edit', price_review: null } })
+
+  await act(async () => { retry.resolve({ settings: newer, choices: [] }) })
+  await waitFor(() => expect(result.current.settings).toMatchObject({ default_message: 'queued edit', price_review: newerReview }))
+  expect((await loadPending(email)).settings).toBeNull()
 })
 
 /**
