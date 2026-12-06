@@ -170,13 +170,32 @@ describe('EditableTable alternative link', () => {
   // Value: protects=the teacher can send one student a Grow link made outside the app, wrapped for the WhatsApp preview, for the balance owed, without preparing a ledger link; fails_when=the entered link isn't sent through billing.alternativeLink with the row's invoice fields, or the message uses another link or amount; why_new=per-student links on top of the billing ledger; seam=billing.alternativeLink
   it('wraps the entered link and sends it in WhatsApp', async () => {
     const wrapped = 'https://calc.example.com/api/pay?g=alternative&t=title&s=signature'
-    const alternativeLink = vi.fn().mockResolvedValue(wrapped)
-    render(createElement(EditableTable, baseProps({ billing: { ...billing, alternativeLink }, defaultMessage: '₪{amount} {link}' })))
+    const saved = {}
+    const alternativeLink = vi.fn(async (row, link) => { saved[row.student] = { link: wrapped, inputs: link.inputs, version: 1, savedAt: Date.UTC(2026, 11, 6) } })
+    const props = baseProps({ billing: { ...billing, alternativeLink, savedAlternativeLink: row => saved[row.student] }, defaultMessage: '₪{amount} {link}' })
+    const { rerender } = render(createElement(EditableTable, props))
     await enter('https://pay.grow.link/alternative')
-    expect(alternativeLink).toHaveBeenCalledWith(expect.objectContaining({ studentName: 'Dana Levy', phone: '050-1234567' }), 'https://pay.grow.link/alternative')
+    expect(alternativeLink).toHaveBeenCalledWith(cleanRow, expect.objectContaining({ studentName: 'Dana Levy', phone: '050-1234567' }), 'https://pay.grow.link/alternative')
     expect(billing.prepare).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByText('📱 שלח קישור חלופי'))
+    rerender(createElement(EditableTable, { ...props }))
+    fireEvent.click(screen.getByText(/📱 שלח קישור חלופי · 6\.12/))
     expect(new URL(window.open.mock.calls[0][0]).searchParams.get('text')).toBe(`₪200 ${wrapped}`)
+  })
+
+  // Value: protects=a link entered days ago can still be sent, but never once the payer/invoice text, the saved invoice or the balance changed; fails_when=usableAlternativeLink stops checking inputs, version or the remaining balance, resending a stale or paid link; why_new=entered links are now kept in the browser; seam=billing.savedAlternativeLink
+  it.each([
+    ['still fits the row', {}, {}, true],
+    ['was made for other payment details', { inputs: 'other' }, {}, false],
+    ['predates a changed saved invoice', { version: 0 }, {}, false],
+    ['is for a balance already paid', {}, { remainingAgorot: 0 }, false],
+  ])('a saved entered link that %s is offered: %s', (_label, entryChange, studentChange, offered) => {
+    const inputs = linkInputs({ payerName: 'Dana Levy', phone: '050-1234567', lessonStudent: 'Dana Levy' })
+    const entry = { link: 'https://calc.example.com/api/pay?saved', inputs, version: 1, savedAt: Date.UTC(2026, 11, 4), ...entryChange }
+    const row = { ...cleanRow, billingStudent: { ...cleanRow.billingStudent, ...studentChange } }
+    render(createElement(EditableTable, baseProps({ rows: [row], billing: { ...billing, savedAlternativeLink: () => entry } })))
+    expect(screen.queryByText('קישור חלופי ✓') !== null).toBe(offered)
+    fireEvent.click(screen.getByText(offered ? 'קישור חלופי ✓' : 'קישור חלופי'))
+    expect(screen.queryByText(/📱 שלח קישור חלופי/) !== null).toBe(offered)
   })
 
   // Value: protects=a link that isn't a Grow payment link is never sent to the server; fails_when=the client-side check is dropped; why_new=carried over from the original alternative link; seam=billing.alternativeLink

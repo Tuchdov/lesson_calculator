@@ -1,5 +1,5 @@
 import { unitAgorot, pricesBeforeReview } from '../lib/invoicePrices.js'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useBilling } from '../hooks/useBilling.js'
 import { EditableTable } from './EditableTable.jsx'
 import { resolveRowPrices, effectiveStudentType, computeRowAmount, reviewResolution, detailsFor, billedLessonCount, payerName, lessonStudentName, applyLessonOverride, splitExcluded } from '../lib/rowPricing.js'
@@ -10,6 +10,7 @@ import { sha256Hex } from '../lib/userSettings.js'
 import { billingRequest, paymentInput } from '../lib/billingClient.js'
 import { rowNeedsRecalc, DEFAULT_LESSON_KEYWORDS, DEFAULT_CANCELLED_KEYWORDS, DEFAULT_PAID_CANCELLATION_PHRASES, DEFAULT_MAKEUP_PHRASES } from '../lib/calendarPayments.js'
 import { requestAlternativeLink, requestPaymentLinks } from '../lib/paymentLinkClient.js'
+import { loadAlternativeLinks, saveAlternativeLink } from '../lib/alternativeLinks.js'
 import { COPY } from '../lib/copy.js'
 import styles from './CalculatorPage.module.css'
 import { ImportWarning } from './ImportWarning.jsx'
@@ -90,6 +91,15 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
   const [actionError, setActionError] = useState(null)
   const [saving, setSaving] = useState(false)
   const invoiceRun = useRef(null)
+  // Entered Grow links saved in this browser (alternativeLinks.js), tagged
+  // with the account they were loaded for.
+  const [alternativeLinks, setAlternativeLinks] = useState({ owner: null, links: {} })
+  useEffect(() => {
+    if (!userEmail) return
+    let active = true
+    loadAlternativeLinks(userEmail).then(links => { if (active) setAlternativeLinks({ owner: userEmail, links }) })
+    return () => { active = false }
+  }, [userEmail])
   // Link progress is owned by App so leaving the page mid-run keeps it
   // visible. It is keyed by month too, so an error from one month never shows
   // on another's table.
@@ -233,9 +243,19 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
     } finally { await billing.refresh() }
   }
 
-  // A Grow link the teacher entered for one student, wrapped for WhatsApp.
-  const alternativeLink = ({ studentName, phone, lessonStudent, paymentProfile, invoiceDescription, numberOfLessons, previewImage }, url) =>
-    requestAlternativeLink(getAccessToken, { studentName, phone, lessonStudent, paymentProfile, invoiceDescription, numberOfLessons, previewImage, month: shownMonth, alternativeLink: url }, userEmail)
+  // A Grow link the teacher entered for one student, wrapped for WhatsApp and
+  // kept in this browser so it can be sent later (alternativeLinks.js).
+  const alternativeLink = async (row, { studentName, phone, lessonStudent, paymentProfile, invoiceDescription, numberOfLessons, previewImage, inputs }, url) => {
+    const owner = userEmail
+    const link = await requestAlternativeLink(getAccessToken, { studentName, phone, lessonStudent, paymentProfile, invoiceDescription, numberOfLessons, previewImage, month: shownMonth, alternativeLink: url }, owner)
+    const key = invoiceKey(shownMonth, row.student)
+    const entry = { link, inputs, version: row.billingStudent?.currentVersion ?? null, savedAt: Date.now() }
+    setAlternativeLinks(previous => previous.owner === owner ? { owner, links: { ...previous.links, [key]: entry } } : previous)
+    // A blocked store still leaves the link sendable until the page reloads.
+    try { await saveAlternativeLink(owner, key, entry) } catch { /* kept in memory */ }
+    return link
+  }
+  const savedAlternativeLink = row => alternativeLinks.owner === userEmail ? alternativeLinks.links[invoiceKey(shownMonth, row.student)] ?? null : null
 
   // Saving issues the month's invoices, so the amounts must be final: no open
   // review items, no name conflicts, and a calculation that is up to date.
@@ -494,7 +514,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
           onTierOverrideChange={onTierOverrideChange}
           lessonOverrides={lessonOverrides}
           onLessonOverrideChange={onLessonOverrideChange}
-          billing={{ ...billing, prepare, alternativeLink, aliasesConflict, collectionBlocked: priceReviewNeeded || choicesNeedReview || billing.importUnconfirmed, rowLink }}
+          billing={{ ...billing, prepare, alternativeLink, savedAlternativeLink, aliasesConflict, collectionBlocked: priceReviewNeeded || choicesNeedReview || billing.importUnconfirmed, rowLink }}
           prepareStatus={Object.fromEntries(tableRows.map(r => [r.student, prepareStatus?.[invoiceKey(shownMonth, r.student)]]))}
           onRowStatusChange={setRowStatus}
           sendBlocked={stale}
