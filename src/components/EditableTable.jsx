@@ -701,7 +701,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
         <td className={styles.center}>
           <span className={styles.owed}>{student ? `₪${formatMoney(student.remainingAgorot)}` : billing?.error ? 'Status unavailable' : COPY.billing.notBilled}</span>
           {student && !saved && <p>Charge differs from saved invoice. Save or adjust it first.</p>}
-          {student && <BillingActions student={student} billing={billing} previewCharge={Math.round(roundedAmount * 100)} />}
+          {student && <BillingActions student={student} billing={billing} previewCharge={Math.round(roundedAmount * 100)} contact={{ phone, payer: effectiveName }} />}
         </td>
         <td className={styles.waCell}>
           <button className={styles.alternativeLinkBtn} onClick={() => { setAlternativeLinkDraft(''); setAlternativeLinkError(''); setExpandedRow(alternativeLinkOpen ? null : `alternative:${row.student}`) }} disabled={editLocked || needsDetails || needsReview || nameConflict || busy} title={alternativeLinkReady ? `קישור חלופי שמור מ־${alternativeLinkDate}` : 'הזן קישור Grow חלופי לשליחה ב־WhatsApp'}>{alternativeLinkReady ? 'קישור חלופי ✓' : 'קישור חלופי'}</button>

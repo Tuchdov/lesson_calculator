@@ -146,3 +146,24 @@ it('treats a request timeout as an uncertain save', async () => {
   await screen.findByText(/may already be recorded/)
   expect(screen.getByLabelText('Amount (₪)').disabled).toBe(true)
 })
+
+// Value: protects=the teacher can resend a historical link in WhatsApp for the amount it charges, greeting the payer, without touching the ledger; fails_when=the message quotes another amount or link, a button appears with no phone to send to, or sending records anything; why_new=quick send for historical links; seam=window.open
+it('sends a historical link in WhatsApp with its own amount', () => {
+  const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+  const student = {
+    id: 'student123', revision: 2, remainingAgorot: 50000, hold: 'Historical payment link', pending: [], invoices: [], payments: [], request: null,
+    legacy: [{ id: 'legacy123', month: '2026-07', amountAgorot: 30000, url: 'https://pay.grow.link/old' }],
+  }
+  const billing = { data: { month: '2026-08' }, action: vi.fn(), refresh: vi.fn() }
+  const { rerender } = render(createElement(BillingActions, { student, billing, previewCharge: 0, contact: { phone: '', payer: 'Rina Paz' } }))
+  expect(screen.queryByText('📱 Send in WhatsApp')).toBeNull()
+  rerender(createElement(BillingActions, { student, billing, previewCharge: 0, contact: { phone: '050-1234567', payer: 'Rina Paz' } }))
+  fireEvent.click(screen.getByText('📱 Send in WhatsApp'))
+  const url = new URL(open.mock.calls[0][0])
+  expect(url.pathname).toBe('/972501234567')
+  const text = url.searchParams.get('text')
+  expect(text).toContain('Rina')
+  expect(text).toContain('₪300')
+  expect(text).toContain('https://pay.grow.link/old')
+  expect(billing.action).not.toHaveBeenCalled()
+})

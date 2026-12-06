@@ -338,7 +338,7 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
               {open === 'pay' && <MarkPaidForm student={student} billing={billing} paused={paused} onDone={onClose} onRecorded={onRecorded} onMore={() => onOpen(student.id, 'review')} />}
               {open === 'remind' && <RemindFallback key={message} message={message} onClose={onClose} paused={stale || paused} />}
               {open === 'phone' && <PhoneForm student={student} onSave={onCustomerDetailChange} onDone={onClose} />}
-              {open === 'review' && <BillingActions student={student} billing={billing} previewCharge={student.currentAgorot} defaultOpen />}
+              {open === 'review' && <BillingActions student={student} billing={billing} previewCharge={student.currentAgorot} defaultOpen contact={{ phone: details.phone, payer: name }} />}
               {open === 'history' && <History student={student} onMore={() => onOpen(student.id, 'review')} />}
             </div>
           </td>
