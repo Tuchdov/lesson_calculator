@@ -45,9 +45,23 @@
 }
 
 .navBtn:hover { background: var(--md-hover); }
-.navBtn.active { background: var(--md-blue-tonal); color: var(--md-blue); }
+.navBtn.active { background: var(--md-blue-tonal); color: var(--md-blue); font-weight: 700; }
 
-.navIcon { font-size: 16px; }
+.navIcon { flex-shrink: 0; }
+
+.badge {
+  margin-left: auto;
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--md-red);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 20px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
 
 .footer {
   padding: 16px 20px;

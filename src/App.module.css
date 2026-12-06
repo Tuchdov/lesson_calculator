@@ -32,3 +32,31 @@
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
+
+/* Settings sync: a refused sync, or different settings in this browser for
+   the teacher to choose between. Shown above every page. */
+.notice {
+  display: grid;
+  gap: 10px;
+  background: var(--md-amber-tonal);
+  color: var(--md-text);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  margin: 0 0 16px;
+}
+.notice p { margin: 0; }
+.noticeActions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.noticePrimary,
+.noticeSecondary {
+  border-radius: var(--radius-pill);
+  padding: 6px 16px;
+  font-family: var(--font-gs);
+  font-size: 14px;
+  cursor: pointer;
+}
+.noticePrimary { background: var(--md-blue); color: #fff; border: none; }
+.noticePrimary:hover { background: var(--md-blue-hover); }
+.noticeSecondary { background: none; border: 1px solid var(--md-border); color: var(--md-text); }
+.noticeSecondary:hover { background: var(--md-hover); }
+.noticePrimary:disabled,
+.noticeSecondary:disabled { opacity: 0.5; cursor: default; }

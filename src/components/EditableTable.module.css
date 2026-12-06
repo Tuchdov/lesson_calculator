@@ -419,3 +419,7 @@
   padding: 0 6px;
   border-radius: var(--radius-pill);
 }
+/* Billing columns remain readable on small screens through tableWrap scrolling. */
+.table { min-width: 960px; }
+
+.owed { display: block; font-variant-numeric: tabular-nums; }

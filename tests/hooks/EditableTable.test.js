@@ -173,6 +173,19 @@ describe('EditableTable discount toggle', () => {
   })
 })
 
+describe('EditableTable amount editing', () => {
+  // Value: protects=the table can't save an amount the server refuses (it would fail to sync); fails_when=a negative amount is saved; why_new=review finding #3; seam=none
+  it('rejects a negative amount without saving', async () => {
+    const onAmountOverrideChange = vi.fn(async () => {})
+    const { container } = render(createElement(EditableTable, { rows: [row], config, month: '2026-03', onAmountOverrideChange }))
+    fireEvent.doubleClick(screen.getByTitle('Double-click to set a one-off amount due for this invoice'))
+    fireEvent.change(container.querySelector('input'), { target: { value: '-50' } })
+    await act(async () => { fireEvent.click(screen.getByTitle('Save')) })
+    expect(onAmountOverrideChange).not.toHaveBeenCalled()
+    expect(screen.getByText('Enter 0 or more')).toBeTruthy()
+  })
+})
+
 describe('EditableTable lesson count editing', () => {
   const COUNT_HINT = 'Double-click to change the number of lessons this month'
 
@@ -197,7 +210,7 @@ describe('EditableTable lesson count editing', () => {
     fireEvent.doubleClick(screen.getByTitle(COUNT_HINT))
     fireEvent.change(screen.getByLabelText('60-min lessons'), { target: { value: '1.5' } })
     fireEvent.click(screen.getByTitle('Save lesson count'))
-    expect(screen.getByText('Enter whole numbers (0 or more)')).toBeTruthy()
+    expect(screen.getByText('Enter whole numbers from 0 to 1000')).toBeTruthy()
     fireEvent.change(screen.getByLabelText('60-min lessons'), { target: { value: '1' } })
     fireEvent.click(screen.getByTitle('Save lesson count'))
     await vi.waitFor(() => expect(onLessonOverrideChange).toHaveBeenCalledWith('2026-03', 'Alice', null))

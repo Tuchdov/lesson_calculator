@@ -2,10 +2,8 @@ import { createElement } from 'react'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { EditableTable } from '../../src/components/EditableTable.jsx'
-import { requestPaymentLink } from '../../src/lib/paymentLinkClient.js'
 import { linkInputs } from '../../src/lib/payments.js'
-
-vi.mock('../../src/lib/paymentLinkClient.js', () => ({ requestPaymentLink: vi.fn() }))
+import { lessonStudentName, payerName } from '../../src/lib/rowPricing.js'
 
 const config = {
   prices: {
@@ -17,23 +15,35 @@ const month = '2026-03'
 const reviewItem = {
   id: 'e1', summary: 'Dana Levy - פיתוח קול', start: '2026-03-10T10:00:00Z', minutes: 75, makeup: false, auto: null,
 }
+// The ledger student behind a row whose ₪200 charge is saved for the month.
+const saved = (id, request = null) => ({
+  id, name: id, aliases: [id], revision: 1, currentAgorot: 20000, currentVersion: 1, paidAgorot: 0, priorAgorot: 0, remainingAgorot: 20000,
+  invoices: [{ id: `invoice-${id}`, month: '2026-03', chargeAgorot: 20000, version: 1 }], pending: [], payments: [], legacy: [], hold: null, request,
+})
 const cleanRow = {
   student: 'Dana Levy', aliases: [], name_conflicts: [], student_type: 'regular',
-  lessons_60: 1, lessons_45: 0, lessons_30: 0, amount_due: 200, review_items: [],
+  lessons_60: 1, lessons_45: 0, lessons_30: 0, amount_due: 200, review_items: [], billingStudent: saved('Dana Levy'),
 }
+// What CalculatorPage sends the ledger for a row (its rowLink).
+const rowLink = (row, details) => {
+  const studentName = payerName(details, row)
+  const lessonStudent = lessonStudentName(row)
+  return { studentName, phone: details.phone, lessonStudent, inputs: linkInputs({ payerName: studentName, phone: details.phone, lessonStudent }) }
+}
+const billing = { data: { month: '2026-03', mode: 'live', recovery: false, students: [] }, loading: false, error: null, refresh: vi.fn(), action: vi.fn(), prepare: vi.fn(), rowLink }
 const customerDetails = { 'Dana Levy': { phone: '050-1234567' } }
 const PREPARE = '🔗 הכן קישור'
 
 function baseProps(overrides = {}) {
   return {
     rows: [cleanRow], config, month, customerDetails,
-    getAccessToken: vi.fn(), onRowStatusChange: vi.fn(), onPaymentLinkChange: vi.fn(),
-    prepareStatus: {}, paymentLinks: {}, reviewResolutions: {}, sendBlocked: false,
+    onRowStatusChange: vi.fn(), billing,
+    prepareStatus: {}, reviewResolutions: {}, sendBlocked: false,
     ...overrides,
   }
 }
 
-// Clicks every button in the table (send, regenerate, chips) so no path that
+// Clicks every button in the table (send, chips) so no path that
 // could mint a link is left untried.
 async function clickEverything() {
   for (const button of screen.queryAllByRole('button')) {
@@ -42,7 +52,7 @@ async function clickEverything() {
 }
 
 beforeEach(() => {
-  requestPaymentLink.mockReset().mockResolvedValue('https://pay.example/1')
+  billing.prepare.mockReset().mockResolvedValue(undefined)
   vi.spyOn(window, 'open').mockImplementation(() => null)
 })
 
@@ -59,41 +69,38 @@ describe('EditableTable send guards', () => {
   ])('never requests a link for a row with %s', async (_label, blocked, unblocked) => {
     const { rerender } = render(createElement(EditableTable, baseProps(blocked)))
     await clickEverything()
-    expect(requestPaymentLink).not.toHaveBeenCalled()
+    expect(billing.prepare).not.toHaveBeenCalled()
     expect(window.open).not.toHaveBeenCalled()
 
     const props = baseProps(unblocked)
     rerender(createElement(EditableTable, props))
     await act(async () => { fireEvent.click(screen.getByText(PREPARE)) })
-    expect(requestPaymentLink).toHaveBeenCalledTimes(1)
-    expect(requestPaymentLink).toHaveBeenCalledWith(props.getAccessToken, expect.objectContaining({
-      studentName: 'Dana Levy', phone: '050-1234567', amount: 200, month,
+    expect(billing.prepare).toHaveBeenCalledTimes(1)
+    expect(billing.prepare).toHaveBeenCalledWith(cleanRow.billingStudent, expect.objectContaining({
+      studentName: 'Dana Levy', phone: '050-1234567', lessonStudent: 'Dana Levy',
     }))
   })
 })
 
 describe('EditableTable with a ready link', () => {
-  const omer = { ...cleanRow, student: 'Omer Paz' }
-  const details = { 'Omer Paz': { phone: '050-5678901', full_name: 'Rina Paz' } }
-  const readyLinks = {
-    [`${month}:Omer Paz`]: {
-      link: 'https://pay.example/omer', amount: 200,
-      inputs: linkInputs({ payerName: 'Rina Paz', phone: '050-5678901', lessonStudent: 'Omer Paz' }),
-    },
+  const ready = {
+    id: 'request-omer', state: 'ready', reusable: true, link: 'https://pay.example/omer',
+    inputs: linkInputs({ payerName: 'Rina Paz', phone: '050-5678901', lessonStudent: 'Omer Paz' }),
   }
+  const omer = { ...cleanRow, student: 'Omer Paz', billingStudent: saved('Omer Paz', ready) }
+  const details = { 'Omer Paz': { phone: '050-5678901', full_name: 'Rina Paz' } }
   const props = overrides => baseProps({
-    rows: [omer], customerDetails: details, paymentLinks: readyLinks,
+    rows: [omer], customerDetails: details,
     defaultMessage: 'שלום {payer}, {student}: ₪{amount} {link}', onCustomPriceChange: vi.fn(), ...overrides,
   })
 
-  // Value: protects=a stale table keeps a ready link's WhatsApp and ↻ buttons and the inline price edit locked, says why, and once fresh sends a message greeting the payer; fails_when=sendBlocked only guards the prepare path, the edit lock is dropped, or {student} turns back into the lesson student; why_new=the ready-link branch and edit lock had no test; seam=none
-  it('pauses send, regenerate and edits while stale, then sends to the payer', async () => {
+  // Value: protects=a stale table keeps a ready link's WhatsApp button and the inline price edit locked, says why, and once fresh sends a message greeting the payer; fails_when=sendBlocked only guards the prepare path, the edit lock is dropped, or {student} turns back into the lesson student; why_new=the ready-link branch and edit lock had no test; seam=none
+  it('pauses send and edits while stale, then sends to the payer', async () => {
     const blocked = props({ sendBlocked: true })
     const { rerender } = render(createElement(EditableTable, blocked))
     const send = screen.getByText('📱 שלח')
     expect(send.disabled).toBe(true)
     expect(send.title).toBe('Press Calculate again first')
-    expect(screen.getByText('↻').disabled).toBe(true)
     // The rate and the amount both read ₪200; neither opens an editor.
     const editable = screen.getAllByText('₪200')
     expect(editable).toHaveLength(2)
@@ -104,14 +111,24 @@ describe('EditableTable with a ready link', () => {
     expect(screen.queryByRole('textbox')).toBeNull()
     await clickEverything()
     expect(window.open).not.toHaveBeenCalled()
-    expect(requestPaymentLink).not.toHaveBeenCalled()
+    expect(billing.prepare).not.toHaveBeenCalled()
     expect(blocked.onCustomPriceChange).not.toHaveBeenCalled()
 
     rerender(createElement(EditableTable, props()))
     await act(async () => { fireEvent.click(screen.getByText('📱 שלח')) })
-    expect(requestPaymentLink).not.toHaveBeenCalled()
+    expect(billing.prepare).not.toHaveBeenCalled()
     const url = new URL(window.open.mock.calls[0][0])
     expect(url.searchParams.get('text')).toBe('שלום Rina Paz, Rina Paz: ₪200 https://pay.example/omer')
+  })
+
+  // Value: protects=a ready link made for another payer, phone or invoice text is never sent, and the row says to close it in Grow first; fails_when=the ledger's reusable flag alone decides, sending the old invoice to the new details; why_new=main's link fingerprint carried into the ledger; seam=none
+  it('holds a ready link whose payment details changed', async () => {
+    render(createElement(EditableTable, props({ customerDetails: { 'Omer Paz': { phone: '050-5678901', full_name: 'Dana Paz' } } })))
+    expect(screen.queryByText('📱 שלח')).toBeNull()
+    expect(screen.getByText('⚠️ קישור קיים').title).toMatch(/details changed/)
+    await clickEverything()
+    expect(window.open).not.toHaveBeenCalled()
+    expect(billing.prepare).not.toHaveBeenCalled()
   })
 })
 
@@ -139,7 +156,7 @@ describe('EditableTable review answers while stale', () => {
     render(createElement(EditableTable, baseProps({ rows: [reviewRow], reviewResolutions: stored, onReviewResolutionChange })))
     await act(async () => { fireEvent.click(screen.getByText(/\+₪0 extra/)) })
     await act(async () => { fireEvent.click(screen.getByText('שמור')) })
-    expect(onReviewResolutionChange).toHaveBeenCalledWith(`${month}:Dana Levy:e1`, { mode: 'free' })
+    expect(onReviewResolutionChange).toHaveBeenCalledWith(month, 'Dana Levy', 'e1', { mode: 'free' })
   })
 })
 
@@ -152,7 +169,7 @@ describe('EditableTable review panel', () => {
     render(createElement(EditableTable, baseProps({ rows: [{ ...cleanRow, review_items: [reviewItem] }], onReviewResolutionChange })))
     await act(async () => { fireEvent.click(screen.getByText(/1 not counted/)) })
     await act(async () => { fireEvent.click(screen.getByText('שמור')) })
-    expect(onReviewResolutionChange).toHaveBeenCalledWith(`${month}:Dana Levy:e1`, { mode: 'prorata' })
+    expect(onReviewResolutionChange).toHaveBeenCalledWith(month, 'Dana Levy', 'e1', { mode: 'prorata' })
     expect(screen.queryByText('שמור')).toBeNull()
   })
 

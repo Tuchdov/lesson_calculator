@@ -2,9 +2,8 @@
 
 Personal tool for a vocal teacher: reads Google Calendar events for a month,
 counts lessons per student, applies per-student pricing, and sends each student
-a WhatsApp payment message. Vite + React 19 SPA, deployed to Vercel. Pure-function
-tests run with `deno test`; React hook and component tests (`tests/hooks/`) run
-with vitest (`npm run test:hooks`). `npm test` runs both.
+a WhatsApp payment message. Vite + React 19 SPA, deployed to Vercel. Run `npm test`
+for the Deno unit, Node/libSQL integration, and Vitest React test suites.
 
 ## Skill routing
 

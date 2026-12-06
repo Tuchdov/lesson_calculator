@@ -51,6 +51,54 @@
 .btnPrimary:hover { background: var(--md-blue-hover); }
 .btnPrimary:disabled { opacity: 0.6; cursor: default; }
 
+.btnText {
+  background: none;
+  color: var(--md-blue);
+  border: none;
+  border-radius: var(--radius-pill);
+  padding: 9px 16px;
+  font-family: var(--font-gs);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.btnText:hover:not(:disabled) { background: var(--md-blue-tonal); }
+.btnText:disabled { color: var(--md-text-muted); cursor: default; }
+
+.csv { margin-left: auto; }
+
+.saveSummary { font-size: 14px; color: var(--md-text-muted); font-variant-numeric: tabular-nums; }
+
+.steps {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--font-gs);
+  font-size: 14px;
+  color: var(--md-text-muted);
+}
+
+.step { display: flex; align-items: center; gap: 8px; }
+.step + .step::before { content: ''; width: 40px; height: 1px; background: var(--md-border); margin-right: 4px; }
+.stepCurrent { color: var(--md-blue); font-weight: 700; }
+.stepDone { color: var(--md-text); }
+
+.stepNumber {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  font-size: 12px;
+}
+
+.stepCurrent .stepNumber { background: var(--md-blue); border-color: var(--md-blue); color: #fff; }
+.stepDone .stepNumber { background: var(--md-green-tonal); border-color: var(--md-green-tonal); color: var(--md-green); }
+
 .btnSecondary {
   background: var(--md-surface);
   color: var(--md-blue);

@@ -8,7 +8,7 @@ export const SETTINGS_KEY_PREFIX = 'vocalCalc:settings:'
 // distinguishable from "not customized yet" everywhere these are read.
 // student_merges maps a calendar name to the months it bills as another
 // student ([{ into, from, until }]), see calendarPayments.js mergedStudentName.
-export const DEFAULT_SETTINGS = { custom_prices: {}, customer_details: {}, default_prices: {}, default_message: '', default_invoice_description: '', preview_image: '', paid_cancellation_phrases: null, cancelled_keywords: null, lesson_keywords: null, makeup_phrases: null, student_merges: {} }
+export const DEFAULT_SETTINGS = { custom_prices: {}, customer_details: {}, default_prices: {}, default_message: '', default_invoice_description: '', preview_image: '', paid_cancellation_phrases: null, cancelled_keywords: null, lesson_keywords: null, makeup_phrases: null, student_merges: {}, price_review: null }
 
 /**
  * SHA-256 of a string as hex, used to key storage by account without storing

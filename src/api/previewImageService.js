@@ -1,4 +1,5 @@
-import { verifyCaller, ServiceError } from './paymentLinkService.js'
+import { ServiceError } from './serviceError.js'
+import { verifyCaller } from './verifyCaller.js'
 
 // The browser shrinks the photo and re-encodes it as JPEG before sending, so
 // anything bigger or not a JPEG didn't come from the app.
