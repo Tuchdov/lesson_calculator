@@ -283,3 +283,10 @@ A restored absence of a request ID never authorizes another provider call. See
 Keep migrations immutable once used outside disposable test databases; future
 schema changes require a new numbered migration. Never edit an applied migration
 to force a production upgrade through its checksum check.
+
+Migration 011 retains payment-result review evidence in
+`payment_result_review_archive`. The migration runner also archives existing
+reviews immediately before applying migration 008. Ambiguous processes still
+require reconciliation; their previous evidence, reviewer, and review time
+remain available in the archive. If an older deployment already applied 008,
+fields it erased must be recovered from a database backup or external records.

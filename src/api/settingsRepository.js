@@ -1,4 +1,4 @@
-import { DURATIONS, PRICE_TIERS, reviewLegacyPrices } from '../lib/invoicePrices.js'
+import { DURATIONS, PRICE_TIERS, reviewLegacyPrices, unitAgorot } from '../lib/invoicePrices.js'
 import { transaction, query, one } from './db.js'
 import { ServiceError } from './serviceError.js'
 import { validateMonth } from '../lib/billing.js'
@@ -98,7 +98,7 @@ function requireSettings(doc) {
   if (review != null && (!record(review) || typeof review.reviewed !== 'boolean'
     || (review.original !== undefined && (!record(review.original) || Object.keys(review.original).some(key => !['default_prices', 'custom_prices'].includes(key))))
     || !Array.isArray(review.changes) || review.changes.some(change => !record(change) || !Array.isArray(change.path)
-      || change.path.some(part => typeof part !== 'string') || typeof change.from !== 'number' || typeof change.to !== 'number'))) fail('Invalid price review.')
+      || change.path.some(part => typeof part !== 'string') || !Number.isFinite(change.from) || change.from < 0 || !isMoney(change.to) || unitAgorot(change.from) / 100 !== change.to))) fail('Invalid price review.')
   return doc
 }
 
@@ -333,7 +333,7 @@ export function createSettingsRepository(db) {
    *   value that already matched but was not based on the saved revision, so
    *   a queued successor cannot use that revision.
    */
-  async function writeChoice(tx, owner, operation) {
+  async function writeChoice(tx, owner, operation, rejected = new Set()) {
     // Every refusal below is thrown before the first write, so a caller may
     // record it with refuseChoice() and continue the transaction.
     const { month, kind, key, value, baseRevision, operationId, conflictId, keepSaved, previousOperationId } = operation
@@ -352,7 +352,7 @@ export function createSettingsRepository(db) {
       const predecessor = await priorOperation(tx, owner, previousOperationId)
       if (!predecessor || JSON.stringify(JSON.parse(predecessor.input).slice(0, 3)) !== JSON.stringify([month, kind, key])) fail('Earlier choice edit is still pending.', 409, { deferred: true })
       const outcome = JSON.parse(predecessor.outcome)
-      expected = outcome.saved && !outcome.stale ? outcome.choice.revision : -1
+      expected = outcome.saved && !outcome.stale && !rejected.has(previousOperationId) ? outcome.choice.revision : -1
     }
     if (conflictId !== undefined) {
       const conflict = await one(tx, 'SELECT proposed_value FROM invoice_choice_conflicts WHERE owner_id=? AND month=? AND kind=? AND choice_key=? AND id=? AND resolved_at IS NULL', [...address, conflictId])
@@ -462,10 +462,11 @@ export function createSettingsRepository(db) {
       if (!Array.isArray(choices) || choices.length > 40) fail('Provide at most 40 queued choice operations.')
       return transaction(db, async tx => {
         const acknowledgements = []
+        const rejected = new Set()
         for (const choice of choices) {
           try {
             requireOperation(choice ?? {})
-            acknowledgements.push(await writeChoice(tx, owner, choice))
+            acknowledgements.push(await writeChoice(tx, owner, choice, rejected))
           } catch (err) {
             // A refused row would otherwise roll back and block every later
             // sync. Invalid rows (400) and definite refusals (409: a reused
@@ -473,6 +474,7 @@ export function createSettingsRepository(db) {
             // whose earlier edit hasn't arrived yet is left unrecorded, so the
             // browser sends it again after that edit.
             if (!(err instanceof ServiceError) || ![400, 409].includes(err.status)) throw err
+            if (choice?.operationId && !err.deferred) rejected.add(choice.operationId)
             if (err.deferred) acknowledgements.push({ operationId: choice.operationId, saved: false, deferred: true, choice: null })
             else acknowledgements.push(await refuseChoice(tx, owner, choice ?? {}, err.message))
           }

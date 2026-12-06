@@ -64,7 +64,19 @@ export function saveRemoteSettings(getAccessToken, owner, settings, baseVersion,
  * @returns {Promise<{doc: object, version: number}>} The saved copy.
  */
 export function acknowledgeRemotePriceReview(getAccessToken, owner, review) {
-  return billingRequest(getAccessToken, PATH, { action: 'acknowledgePriceReview', review }, { owner }).then(requireSaved)
+  const controller = new AbortController()
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new Error('Price acknowledgement timed out. Refresh or retry to confirm its outcome.'))
+    }, 10_000)
+  })
+  // Race also bounds token acquisition when it does not observe abort.
+  return Promise.race([
+    billingRequest(getAccessToken, PATH, { action: 'acknowledgePriceReview', review }, { owner, signal: controller.signal }).then(requireSaved),
+    timeout,
+  ]).finally(() => clearTimeout(timer))
 }
 
 /**

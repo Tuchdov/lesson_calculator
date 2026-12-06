@@ -484,11 +484,12 @@ it.each([[false, false], [true, false], [false, true], [true, true]])('preserves
   let failure
   await act(async () => { failure = await hook.result.current.acknowledgePrices().catch(e => e) })
   expect(failure?.status).toBe(conflict ? 409 : undefined)
-  expect(hook.result.current.settings).toEqual(expect.objectContaining({ default_message: 'queued message', default_invoice_description: legacy ? '' : 'from another device', price_review: nextReview }))
+  expect(hook.result.current.settings).toEqual(expect.objectContaining({ default_message: 'queued message', default_invoice_description: '', price_review: review }))
   expect((await loadUserSettings(email)).default_message).toBe('queued message')
   const pending = (await loadPending(email)).settings
-  expect(pending.baseVersion).toBe(3)
-  expect(pending.baseDoc).toEqual(returned.doc)
+  expect(pending.baseVersion).toBe(2)
+  expect(pending.baseDoc).toEqual(legacy ? undefined : initial)
+  expect(hook.result.current.priceReview).toEqual(nextReview)
   expect(pending.doc.default_message).toBe('queued message')
   await act(() => hook.result.current.saveSettings(s => ({ ...s, preview_image: 'second edit' })))
   expect(saveRemoteSettings).toHaveBeenCalledTimes(1)
@@ -496,10 +497,10 @@ it.each([[false, false], [true, false], [false, true], [true, true]])('preserves
   hook.unmount()
   loadRemote.mockRejectedValue(new Error('offline'))
   const reloaded = await synced()
-  expect(reloaded.result.current.settings).toEqual(expect.objectContaining({ default_message: 'queued message', preview_image: 'second edit', price_review: nextReview }))
+  expect(reloaded.result.current.settings).toEqual(expect.objectContaining({ default_message: 'queued message', preview_image: 'second edit', price_review: review }))
 })
 
-it('leaves queued edits intact if acknowledgement reconciliation cannot persist', async () => {
+it('does not write queued edits during acknowledgement even if storage writes are denied', async () => {
   const review = { changes: [], reviewed: false }
   loadRemote.mockResolvedValue({ settings: { doc: { ...savedDoc, price_review: review }, version: 2 }, choices: [] })
   const { result } = await synced()
@@ -515,7 +516,7 @@ it('leaves queued edits intact if acknowledgement reconciliation cannot persist'
   let failure
   try {
     await act(async () => { failure = await result.current.acknowledgePrices().catch(e => e) })
-    expect(failure).toBeTruthy()
+    expect(failure).toBeUndefined()
     expect(result.current.settings.default_message).toBe('keep me')
     expect(await loadPending(email)).toEqual(pending)
     expect((await loadUserSettings(email)).default_message).toBe('keep me')
@@ -537,4 +538,48 @@ it('ignores a price acknowledgement that completes after switching accounts', as
   await waitFor(() => expect(hook.result.current.settings.default_message).toBe('other account'))
   await act(async () => { finish({ doc: savedDoc, version: 3 }); await acknowledgment })
   expect(hook.result.current.settings.default_message).toBe('other account')
+})
+
+it('price acknowledgement leaves conflicting edits for normal sync to review', async () => {
+  const review = { changes: [], reviewed: false }
+  const initial = { ...savedDoc, price_review: review }
+  loadRemote.mockResolvedValue({ settings: { doc: initial, version: 2 }, choices: [] })
+  const { result } = await synced()
+  saveRemoteSettings.mockRejectedValueOnce(new Error('offline'))
+  await act(() => result.current.saveSettings(s => ({ ...s, default_message: 'local change' })))
+  const pending = await loadPending(email)
+  const remote = { doc: { ...savedDoc, default_message: 'remote change' }, version: 4 }
+  acknowledgeRemotePriceReview.mockResolvedValueOnce(remote)
+  await act(() => result.current.acknowledgePrices())
+  expect(await loadPending(email)).toEqual(pending)
+  loadRemote.mockResolvedValue({ settings: remote, choices: [] })
+  await act(() => result.current.retrySync())
+  await waitFor(() => expect(result.current.localCopy?.default_message).toBe('local change'))
+  expect(result.current.settings.default_message).toBe('remote change')
+  expect(saveRemoteSettings).toHaveBeenCalledTimes(1)
+})
+
+it.each([false, true])('keeps a newer other-tab outbox and its rounded-price review (conflict: %s)', async conflict => {
+  const accountReview = { changes: [], reviewed: false }
+  loadRemote.mockResolvedValue({ settings: { doc: { ...savedDoc, price_review: accountReview }, version: 2 }, choices: [] })
+  const { result } = await synced()
+  saveRemoteSettings.mockRejectedValueOnce(new Error('offline'))
+  await act(() => result.current.saveSettings(s => ({ ...s, default_message: 'local change' })))
+  const roundedReview = { changes: [{ path: ['custom_prices', 'Dana', '60'], from: 100.666, to: 100.67 }], reviewed: false }
+  let newer
+  acknowledgeRemotePriceReview.mockImplementationOnce(async () => {
+    const pending = (await loadPending(email)).settings
+    const doc = { ...pending.doc, preview_image: 'other tab', custom_prices: { Dana: { 60: 100.67 } }, price_review: roundedReview }
+    await queuePendingSettings(email, doc, undefined, { version: pending.baseVersion, doc: pending.baseDoc })
+    await saveUserSettings(email, doc)
+    newer = await loadPending(email)
+    if (conflict) throw Object.assign(new Error('changed'), { status: 409, body: { current: { doc: { ...savedDoc, price_review: accountReview }, version: 3 } } })
+    return { doc: savedDoc, version: 3 }
+  })
+  await act(async () => { await result.current.acknowledgePrices().catch(() => {}) })
+  expect(await loadPending(email)).toEqual(newer)
+  expect((await loadUserSettings(email)).preview_image).toBe('other tab')
+  expect(result.current.settings.preview_image).toBe('other tab')
+  expect(result.current.priceReview.changes).toEqual(roundedReview.changes)
+  if (!conflict) await expect(result.current.acknowledgePrices()).rejects.toThrow(/Sync the queued price changes/)
 })

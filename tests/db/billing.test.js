@@ -902,3 +902,23 @@ test('an eligible pending approval that already expired never dispatches', async
   assert.equal(job.state, 'needs_review')
   assert.match(job.error, /expired/)
 })
+
+test('upgrading past 008 preserves explicit review evidence in the audit archive', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lesson-review-audit-'))
+  const db = createDatabase({ url: `file:${join(directory, 'billing.db')}` })
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
+  const migrations = await readMigrations()
+  await migrate(db, migrations.filter(m => m.version <= 7))
+  await db.execute("INSERT INTO students(id,owner_id,display_name,revision) VALUES('audit-student','teacher@example.com','Alice Smith',1)")
+  const conflict = { ...result, processId: 'audit-secondary' }
+  await db.execute({ sql: `INSERT INTO payment_requests(id,owner_id,student_id,request_id,payload_hash,snapshot,revision,amount_agorot,month,state,resolution,environment,merchant,process_id,process_token,url,conflict_result)
+    VALUES(?,?,?,?,?,?,?,?,?,'cancelled',?,?,?,?,?,?,?)`, args: ['audit-request', owner, 'audit-student', 'client-request', 'hash', '[]', 1, 30000, '2026-08', 'Explicit review evidence', options.environment, options.merchant, result.processId, result.processToken, result.link, JSON.stringify(conflict)] })
+  await db.execute({ sql: `INSERT INTO payment_request_results(request_id,process_id,process_token,url,amount_agorot,evidence,reviewed_by,reviewed_at) VALUES(?,?,?,?,?,?,?,'2026-12-01 10:00:00')`, args: ['audit-request', conflict.processId, conflict.processToken, conflict.link, conflict.amountAgorot, 'Explicit review evidence', owner] })
+  await migrate(db, migrations)
+  const archived = await one(db, 'SELECT evidence,reviewed_by,reviewed_at FROM payment_result_review_archive')
+  assert.deepEqual({ ...archived }, { evidence: 'Explicit review evidence', reviewed_by: owner, reviewed_at: '2026-12-01 10:00:00' })
+  assert.equal((await one(db, 'SELECT reviewed_at FROM payment_request_results')).reviewed_at, null)
+  assert.equal((await one(db, 'SELECT state FROM payment_requests')).state, 'needs_review')
+  await migrate(db, migrations)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_result_review_archive')).n, 1)
+})

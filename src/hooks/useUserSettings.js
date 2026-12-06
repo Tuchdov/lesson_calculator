@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useLayoutEffect } from 'react'
+import { useState, useEffect, useCallback, useRef, useLayoutEffect, useMemo } from 'react'
 import { loadUserSettings, saveUserSettings, DEFAULT_SETTINGS, SETTINGS_KEY_PREFIX, sha256Hex } from '../lib/userSettings.js'
 import { datedStudentMerges, currentMonthKey } from '../lib/calendarPayments.js'
 import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice, settingsDoc, acknowledgeRemotePriceReview } from '../lib/settingsClient.js'
@@ -98,6 +98,7 @@ export function useUserSettings(userEmail, getAccessToken) {
   const [syncNotice, setSyncNotice] = useState(null)
   const [choiceConflicts, setChoiceConflicts] = useState([])
   const [priceReview, setPriceReview] = useState(null)
+  const [acknowledgedSettings, setAcknowledgedSettings] = useState(null)
   const [retry, setRetry] = useState(0)
   const retrySync = useCallback(() => setRetry(n => n + 1), [])
   const session = useRef(null)
@@ -126,6 +127,7 @@ export function useUserSettings(userEmail, getAccessToken) {
     setSyncNotice(null)
     setChoiceConflicts([])
     setPriceReview(null)
+    setAcknowledgedSettings(null)
   }
 
   useLayoutEffect(() => {
@@ -180,22 +182,21 @@ export function useUserSettings(userEmail, getAccessToken) {
    * Shows a saved copy and caches it in this browser.
    * @param {string} email The account it belongs to.
    * @param {{doc: object, version: number}} saved The server copy.
-   * @param {object|null} [pendingDoc] Persisted edits to keep visible while queued.
+   * @param {boolean} [cache] Whether to write the browser cache.
    * @returns {object} The settings shown.
    */
-  const adopt = useCallback((email, saved, pendingDoc = null) => {
+  const adopt = useCallback((email, saved, cache = true) => {
     if (snapshots.current && saved.version < snapshots.current.version) return latest.current
     const normalized = normalizeLegacyPrices(saved.doc)
     const next = { ...DEFAULT_SETTINGS, ...normalized.doc }
     snapshots.current = saved
     knownBase.current = { ...saved, doc: settingsDoc(next) }
-    // Acknowledgements may advance the server base while edits remain queued.
-    const visible = pendingDoc ?? next
-    version.current = pendingDoc ? null : saved.version
-    show(visible)
-    saveUserSettings(email, visible).catch(() => {})
+    version.current = saved.version
+    setAcknowledgedSettings(null)
+    show(next)
+    if (cache) saveUserSettings(email, next).catch(() => {})
     rememberSettingsVersion(email, saved.version, undefined, settingsDoc(next)).catch(() => {})
-    return visible
+    return next
   }, [show])
 
   /**
@@ -595,12 +596,24 @@ export function useUserSettings(userEmail, getAccessToken) {
 
   // The account's review (set when an import rounded prices) applies in every
   // browser; this browser's own record covers a copy it rounded itself.
-  const accountReview = settings.price_review
-  const shownPriceReview = accountReview && !accountReview.reviewed ? accountReview : priceReview
+  const accountReview = acknowledgedSettings ? acknowledgedSettings.doc.price_review : settings.price_review
+  const shownPriceReview = useMemo(() => {
+    const at = (doc, path) => path.reduce((node, key) => node?.[key], doc)
+    const queuedChanges = acknowledgedSettings && settings.price_review && !settings.price_review.reviewed
+      ? settings.price_review.changes.filter(change => at(settings, change.path) === change.to
+        && at(acknowledgedSettings.doc, change.path) !== change.to) : []
+    const reviewChanges = new Map([...(accountReview?.reviewed ? [] : accountReview?.changes ?? []), ...queuedChanges]
+      .map(change => [JSON.stringify(change.path), change]))
+    return queuedChanges.length ? { changes: [...reviewChanges.values()], reviewed: false }
+      : accountReview && !accountReview.reviewed ? accountReview : priceReview
+  }, [settings, acknowledgedSettings, accountReview, priceReview])
 
   const acknowledgePrices = useCallback(async () => {
     const active = session.current
     if (!shownPriceReview || active?.owner !== userEmail) return
+    if (acknowledgedSettings && !accountReview && settings.price_review && !settings.price_review.reviewed) {
+      throw new Error('Sync the queued price changes before acknowledging them.')
+    }
     if (accountReview) {
       // Only this action clears the review; ordinary saves can't. It bumps
       // the version, so it waits its turn with this browser's saves.
@@ -609,14 +622,12 @@ export function useUserSettings(userEmail, getAccessToken) {
         const reconcile = async saved => {
           const pending = await loadPending(userEmail)
           if (session.current !== active) return
-          if (!pending.settings) return adopt(userEmail, saved)
-          const merged = pending.settings.baseDoc
-            ? rebaseSettings(pending.settings.baseDoc, saved.doc, pending.settings.doc, () => true)
-            : { ...pending.settings.doc }
-          merged.price_review = saved.doc.price_review ?? null
-          // Persist first: a failed write must leave the visible edits intact.
-          await queuePendingSettings(userEmail, merged, undefined, saved)
-          if (session.current === active) adopt(userEmail, saved, { ...DEFAULT_SETTINGS, ...merged })
+          // Acknowledgement never chooses between settings copies or rewrites
+          // the outbox/cache. Normal sync must compare the original base.
+          if (!pending.settings) return adopt(userEmail, saved, false)
+          version.current = null
+          setAcknowledgedSettings(saved)
+          show({ ...DEFAULT_SETTINGS, ...pending.settings.doc })
         }
         try {
           const saved = await acknowledgeRemotePriceReview(tokenRef.current, userEmail, accountReview)
@@ -636,7 +647,7 @@ export function useUserSettings(userEmail, getAccessToken) {
     const reviewed = { ...priceReview, reviewed: true }
     if (!local(PRICE_BACKUP_PREFIX + hash, JSON.stringify(reviewed))) throw new Error('The price review could not be saved on this browser.')
     setPriceReview(reviewed)
-  }, [userEmail, priceReview, shownPriceReview, accountReview, adopt])
+  }, [userEmail, priceReview, shownPriceReview, accountReview, acknowledgedSettings, settings.price_review, adopt, show])
 
   return { settings, saveSettings, isReady, choices, saveInvoiceChoice, choiceConflicts, resolveChoice,
     localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice, retrySync, priceReview: shownPriceReview, acknowledgePrices }

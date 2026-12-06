@@ -217,6 +217,8 @@ test('a reused operation ID is refused and an early successor deferred, without 
   await repo.mergeChoices(owner, { choices: [{ ...row, value: 120, baseRevision: 1, operationId: 'never-recorded' }], overwrite: true })
   const later = await repo.mergeChoices(owner, { choices: [orphan], overwrite: true })
   assert.equal(later.acknowledgements[0].deferred, undefined)
+  assert.equal(later.acknowledgements[0].saved, true)
+  assert.equal(later.choices.find(c => c.key === 'Dana').value, 150)
   assert.deepEqual(result.choices.map(c => [c.key, c.value]), [['Dana', 100], ['Noa', 50]])
   // The original operation keeps its recorded outcome.
   assert.equal((await repo.mergeChoices(owner, { choices: [first], overwrite: true })).acknowledgements[0].saved, true)
@@ -283,4 +285,32 @@ test('legacy sub-agora prices import alongside intact contacts and intentional e
   assert.equal(saved.settings.doc.cancelled_keywords, null)
   assert.deepEqual(saved.priceChanges.map(change => change.from), [100.666, 100.125])
   assert.equal(saved.settings.doc.price_review.reviewed, false)
+})
+
+test('a price review cannot invent a pre-rounding price', async t => {
+  const { repo } = await setup(t)
+  const make = from => ({ ...doc, custom_prices: { Dana: { 60: 120 } }, price_review: {
+    reviewed: false, changes: [{ path: ['custom_prices', 'Dana', '60'], from, to: 120 }],
+  } })
+  for (const from of [80, 120.01, -120, Infinity, NaN]) {
+    await assert.rejects(repo.saveSettings(owner, { doc: make(from), baseVersion: 0 }), /Invalid price review/)
+  }
+  assert.equal((await repo.saveSettings(owner, { doc: make(119.999), baseVersion: 0 })).doc.price_review.changes[0].from, 119.999)
+})
+
+test('a refused reused ID cannot authorize its batch successor', async t => {
+  const { repo } = await setup(t)
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  const first = operation({ ...row, value: 100 })
+  await repo.setChoice(owner, first)
+  const successor = operation({ ...row, value: 150, previousOperationId: first.operationId }, 1)
+  const result = await repo.mergeChoices(owner, { overwrite: true, choices: [{ ...first, value: 120 }, successor] })
+  assert.ok(result.acknowledgements[0].refused)
+  assert.equal(result.acknowledgements[1].saved, false)
+  assert.equal(result.choices[0].value, 100)
+  assert.equal(result.conflicts[0].value, 150)
+  const validSuccessor = operation({ ...row, value: 175, previousOperationId: first.operationId }, 1)
+  const replay = await repo.mergeChoices(owner, { overwrite: true, choices: [first, validSuccessor] })
+  assert.equal(replay.acknowledgements[1].saved, true)
+  assert.equal(replay.choices[0].value, 175)
 })

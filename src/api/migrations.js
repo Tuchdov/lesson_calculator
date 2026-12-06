@@ -17,6 +17,18 @@ export async function migrate(db, migrations) {
     }
     for (const migration of migrations) {
       if (applied.some(m => m.version === migration.version)) continue
+      // 008 must reopen ambiguous reviews, but their provenance cannot be
+      // inferred from equal evidence. Preserve the complete audit first.
+      if (migration.version === 8) {
+        await tx.executeMultiple(`CREATE TABLE IF NOT EXISTS payment_result_review_archive (
+          result_id INTEGER PRIMARY KEY, request_id TEXT NOT NULL,
+          evidence TEXT, reviewed_by TEXT, reviewed_at TEXT,
+          archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT OR IGNORE INTO payment_result_review_archive(result_id,request_id,evidence,reviewed_by,reviewed_at)
+        SELECT id,request_id,evidence,reviewed_by,reviewed_at FROM payment_request_results
+        WHERE evidence IS NOT NULL OR reviewed_by IS NOT NULL OR reviewed_at IS NOT NULL;`)
+      }
       await tx.executeMultiple(migration.sql)
       await tx.execute({ sql: 'INSERT INTO schema_migrations(version,checksum) VALUES(?,?)', args: [migration.version, migration.checksum] })
     }
