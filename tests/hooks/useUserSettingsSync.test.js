@@ -1,9 +1,9 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useUserSettings, STALE_SAVE_MESSAGE, SYNC_TIMEOUT_MS } from '../../src/hooks/useUserSettings.js'
-import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice } from '../../src/lib/settingsClient.js'
+import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice, acknowledgeRemotePriceReview } from '../../src/lib/settingsClient.js'
 import { DEFAULT_SETTINGS, saveUserSettings, loadUserSettings, sha256Hex } from '../../src/lib/userSettings.js'
-import { saveAmountOverride, saveChoice, loadPending, queuePendingSettings, clearPending } from '../../src/lib/payments.js'
+import { saveAmountOverride, saveExcludedStudent, saveChoice, loadPending, queuePendingSettings, queuePendingChoice, clearPending } from '../../src/lib/payments.js'
 
 vi.mock('../../src/lib/payments.js', async importOriginal => {
   const original = await importOriginal()
@@ -17,6 +17,7 @@ vi.mock('../../src/lib/settingsClient.js', async importOriginal => ({
   importLocal: vi.fn(),
   mergeRemoteChoices: vi.fn(),
   setRemoteChoice: vi.fn(),
+  acknowledgeRemotePriceReview: vi.fn(),
 }))
 
 const email = 'teacher@example.com'
@@ -188,6 +189,16 @@ describe('useUserSettings synced with the server', () => {
     expect(saveRemoteSettings).toHaveBeenCalledWith(token, email, expect.objectContaining({ default_message: 'from this browser' }), 2)
     expect(result.current.settings.default_message).toBe('from this browser')
     expect(result.current.localCopy).toBeNull()
+  })
+
+  // Value: protects=a browser copy can't clear the account's unacknowledged price rounding; fails_when=applyLocalCopy saves price_review null; why_new=account-level price review; seam=settingsClient
+  it('keeps the account price review when saving this browser\'s copy', async () => {
+    await saveUserSettings(email, browser)
+    const review = { original: { default_prices: { regular: { 60: 100.666 } } }, changes: [{ path: ['default_prices', 'regular', '60'], from: 100.666, to: 100.67 }], reviewed: false }
+    loadRemote.mockResolvedValue({ settings: { doc: { ...savedDoc, price_review: review }, version: 2 }, choices: [] })
+    const { result } = await synced()
+    await act(() => result.current.applyLocalCopy())
+    expect(saveRemoteSettings).toHaveBeenCalledWith(token, email, expect.objectContaining({ default_message: 'from this browser', price_review: review }), 2)
   })
 
   // Value: protects=an outdated tab or device can't overwrite newer settings, and saving again after the warning works; fails_when=a 409 is swallowed, the version isn't sent, or the newer copy isn't loaded; why_new=optimistic concurrency on settings; seam=settingsClient
@@ -364,4 +375,91 @@ it('hydrates settings from the server when browser reads are denied', async () =
   const { result } = await synced()
   expect(result.current.settings).toEqual(savedDoc)
   read.mockRestore()
+})
+
+// Value: protects=an offline reload shows the edits waiting in the outbox; fails_when=the cached choices show without the queued ones; why_new=PR review; seam=payments outbox
+it('shows queued monthly choices over the cached ones on an offline reload', async () => {
+  await saveAmountOverride(email, '2026-11', 'Dana', 100)
+  await saveAmountOverride(email, '2026-11', 'Noa', 50)
+  await saveExcludedStudent(email, '2026-11', 'Gil', true)
+  await queuePendingChoice(email, { month: '2026-11', kind: 'amount', key: 'Dana', value: 200, operationId: 'op-1', baseRevision: 1 })
+  await queuePendingChoice(email, { month: '2026-11', kind: 'excluded', key: 'Gil', value: null, operationId: 'op-2', baseRevision: 1 })
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  loadRemote.mockRejectedValue(new Error('offline'))
+  const { result } = await synced()
+  await waitFor(() => expect(result.current.choices).not.toBeNull())
+  const shown = Object.fromEntries(result.current.choices.filter(c => c.value !== null).map(c => [`${c.kind}:${c.key}`, c.value]))
+  expect(shown).toEqual({ 'amount:Dana': 200, 'amount:Noa': 50 })
+})
+
+// Value: protects=a late response with an older conflict list can't lift an invoice review block; fails_when=conflicts follow response arrival order; why_new=PR review; seam=settingsClient
+it('keeps the newer conflict list when an older choice response arrives last', async () => {
+  loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 1 }, choices: [], conflicts: [], conflictStamp: 1 })
+  const conflict = { id: 7, month: '2026-11', kind: 'amount', key: 'Noa', value: 90 }
+  let finishFirst
+  setRemoteChoice.mockImplementationOnce((_t, _o, choice) => new Promise(resolve => {
+    finishFirst = () => resolve({ operationId: choice.operationId, saved: true, choices: [{ ...choice, revision: 1 }], conflicts: [], conflictStamp: 2 })
+  }))
+  setRemoteChoice.mockImplementationOnce(async (_t, _o, choice) => ({ operationId: choice.operationId, saved: true, choices: [{ ...choice, revision: 1 }], conflicts: [conflict], conflictStamp: 4 }))
+  const { result } = await synced()
+  let first
+  await act(async () => {
+    first = result.current.saveInvoiceChoice({ month: '2026-11', kind: 'amount', key: 'Dana', value: 100 })
+    await result.current.saveInvoiceChoice({ month: '2026-11', kind: 'amount', key: 'Gil', value: 120 })
+  })
+  expect(result.current.choiceConflicts).toEqual([conflict])
+  await act(async () => { finishFirst(); await first })
+  expect(result.current.choiceConflicts).toEqual([conflict])
+})
+
+// Value: protects=a queued choice the server refuses leaves the outbox and is reported instead of blocking every later sync; fails_when=the refusal is retried forever or silently dropped; why_new=PR review; seam=settingsClient
+it('reports and drops a queued choice the server refuses', async () => {
+  await queuePendingChoice(email, { month: '2026-11', kind: 'amount', key: 'Dana', value: 1_000_001, operationId: 'op-1', baseRevision: 1 })
+  loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 1 }, choices: [], conflicts: [] })
+  mergeRemoteChoices.mockImplementation(async (_t, _o, choices) => ({
+    skipped: 0, choices: [], conflicts: [],
+    acknowledgements: choices.map(row => ({ operationId: row.operationId, saved: false, refused: 'Invalid invoice choice.', choice: null })),
+  }))
+  const { result } = await synced()
+  expect(result.current.syncNotice).toMatch(/1 monthly choice saved offline was refused and not saved: Invalid invoice choice\./)
+  expect((await loadPending(email)).choices).toEqual([])
+})
+
+// Value: protects=an offline edit whose earlier edit hasn't synced yet is kept for the next sync, not dropped; fails_when=a deferred acknowledgement clears the outbox; why_new=deferred choice operations; seam=settingsClient
+it('keeps a deferred queued choice for the next sync', async () => {
+  await queuePendingChoice(email, { month: '2026-11', kind: 'amount', key: 'Dana', value: 150, operationId: 'op-2', baseRevision: 1, previousOperationId: 'op-1' })
+  loadRemote.mockResolvedValue({ settings: { doc: savedDoc, version: 1 }, choices: [], conflicts: [] })
+  mergeRemoteChoices.mockImplementation(async (_t, _o, choices) => ({
+    skipped: 0, choices: [], conflicts: [],
+    acknowledgements: choices.map(row => ({ operationId: row.operationId, saved: false, deferred: true, choice: null })),
+  }))
+  const { result } = await synced()
+  expect(result.current.syncNotice).toMatch(/1 monthly choice is waiting for an earlier edit to sync/)
+  expect((await loadPending(email)).choices.map(row => row.operationId)).toEqual(['op-2'])
+})
+
+// Value: protects=a price review recorded on the account shows in a browser that never imported, and acknowledging clears it on the account; fails_when=the review lives only in the importing browser; why_new=PR review; seam=settingsClient
+it('shows the account’s price review and clears it on acknowledgement', async () => {
+  const review = { original: { custom_prices: { Dana: { 60: 100.125 } } }, changes: [{ path: ['custom_prices', 'Dana', '60'], from: 100.125, to: 100.13 }], reviewed: false }
+  loadRemote.mockResolvedValue({ settings: { doc: { ...savedDoc, price_review: review }, version: 2 }, choices: [], conflicts: [] })
+  const { result } = await synced()
+  expect(result.current.priceReview).toEqual(review)
+  acknowledgeRemotePriceReview.mockResolvedValue({ doc: { ...savedDoc, price_review: null }, version: 3 })
+  await act(() => result.current.acknowledgePrices())
+  expect(acknowledgeRemotePriceReview).toHaveBeenCalledWith(token, email, review)
+  expect(saveRemoteSettings).not.toHaveBeenCalled()
+  expect(result.current.priceReview).toBeNull()
+})
+
+// Value: protects=a review that changed on another device is shown again instead of being acknowledged unseen; fails_when=a 409 is swallowed or the newer review isn't loaded; why_new=dedicated acknowledgement action; seam=settingsClient
+it('loads the newer review when the acknowledged one changed', async () => {
+  const review = { original: { custom_prices: { Dana: { 60: 100.125 } } }, changes: [{ path: ['custom_prices', 'Dana', '60'], from: 100.125, to: 100.13 }], reviewed: false }
+  const newer = { ...review, changes: [...review.changes, { path: ['custom_prices', 'Noa', '60'], from: 90.005, to: 90.01 }] }
+  loadRemote.mockResolvedValue({ settings: { doc: { ...savedDoc, price_review: review }, version: 2 }, choices: [], conflicts: [] })
+  const { result } = await synced()
+  acknowledgeRemotePriceReview.mockRejectedValue(Object.assign(new Error('The price changes to review have changed. Review them again.'), { status: 409, body: { current: { doc: { ...savedDoc, price_review: newer }, version: 3 } } }))
+  let error
+  await act(async () => { error = await result.current.acknowledgePrices().catch(e => e) })
+  expect(error.message).toMatch(/changed/)
+  expect(result.current.priceReview).toEqual(newer)
 })

@@ -1,4 +1,4 @@
-import { chooseSettingsValue, equalSettingsValue } from '../lib/settingsEdits.js'
+import { chooseSettingsValue, equalSettingsValue, rebaseSettings } from '../lib/settingsEdits.js'
 import { useState, useEffect, useRef } from 'react'
 import { buildPaymentMessage, DEFAULT_MESSAGE_TEMPLATE } from '../lib/whatsapp.js'
 import { DEFAULT_CANCELLED_KEYWORDS, DEFAULT_PAID_CANCELLATION_PHRASES, DEFAULT_LESSON_KEYWORDS, DEFAULT_MAKEUP_PHRASES, MAKEUP_AUTO_MIN, MAKEUP_AUTO_MAX, currentMonthKey } from '../lib/calendarPayments.js'
@@ -155,7 +155,10 @@ export function SettingsPage({ config, settings, onSave, getAccessToken, exportD
         if (equalSettingsValue(savedDoc[setting], draft[setting])) continue
         const [set, value] = setters[field]
         committed[field] = value
-        set(current => equalSettingsValue(current, visibleDraft[field]) ? value : current)
+        // Prices merge one by one, so a price saved on another device replaces
+        // the shown one unless the teacher edited that price meanwhile.
+        if (field === 'prices') set(current => rebaseSettings(visibleDraft.prices, value, current, () => true))
+        else set(current => equalSettingsValue(current, visibleDraft[field]) ? value : current)
       }
       setSubmitted(committed)
       base.current = savedDoc

@@ -1,4 +1,4 @@
-import { unitAgorot } from '../lib/invoicePrices.js'
+import { unitAgorot, pricesBeforeReview } from '../lib/invoicePrices.js'
 import { useMemo, useRef, useState } from 'react'
 import { useBilling } from '../hooks/useBilling.js'
 import { EditableTable } from './EditableTable.jsx'
@@ -12,6 +12,7 @@ import { rowNeedsRecalc, DEFAULT_LESSON_KEYWORDS, DEFAULT_CANCELLED_KEYWORDS, DE
 import { requestPaymentLinks } from '../lib/paymentLinkClient.js'
 import { COPY } from '../lib/copy.js'
 import styles from './CalculatorPage.module.css'
+import { ImportWarning } from './ImportWarning.jsx'
 
 // The server takes at most 40 links per request (durablePaymentService.js).
 const PREPARE_BATCH = 40
@@ -205,7 +206,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
   const aliasesConflict = tableRows.some((row, index) => row.billingStudent && tableRows.some((other, j) => j !== index && row.billingStudent.id === other.billingStudent?.id))
   const priceReviewNeeded = priceReview && !priceReview.reviewed
   const choicesNeedReview = choiceConflicts.some(conflict => conflict.month === shownMonth)
-  const canCollect = row => !priceReviewNeeded && !choicesNeedReview && !aliasesConflict && !stale && saved(row) && billing.data?.mode === 'live' && !billing.data.recovery && !billing.loading && !billing.error && !row.billingStudent.hold && !row.billingStudent.pending.length && row.billingStudent.remainingAgorot > 0
+  const canCollect = row => !priceReviewNeeded && !choicesNeedReview && !aliasesConflict && !stale && saved(row) && billing.data?.mode === 'live' && !billing.data.recovery && !billing.loading && !billing.error && !billing.importUnconfirmed && !row.billingStudent.hold && !row.billingStudent.pending.length && row.billingStudent.remainingAgorot > 0
 
   /**
    * Everything besides the amount that shapes a row's link, as sent to the
@@ -234,12 +235,11 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
 
   // Saving issues the month's invoices, so the amounts must be final: no open
   // review items, no name conflicts, and a calculation that is up to date.
+  const earlier = priceReviewNeeded ? pricesBeforeReview(priceReview, { default_prices: config?.prices, custom_prices: customPrices }) : null
   const changedCharges = !priceReviewNeeded ? [] : priced.flatMap(({ row, amount, override }) => {
     if (override != null) return []
     const type = effectiveStudentType(row, tierOverrides, shownMonth)
-    const oldPrices = resolveRowPrices(row.student, type === 'regular', {
-      prices: priceReview.original.default_prices?.regular ? priceReview.original.default_prices : config?.prices,
-    }, priceReview.original.custom_prices?.[row.student])
+    const oldPrices = resolveRowPrices(row.student, type === 'regular', { prices: earlier.default_prices }, earlier.custom_prices?.[row.student])
     const lessons = ['60', '45', '30'].reduce((total, duration) => total + row[`lessons_${duration}`] * Number(oldPrices[duration]), 0)
     const extra = (row.review_items ?? []).reduce((total, item) => {
       const answer = reviewResolution(item, reviewResolutions, shownMonth, row)
@@ -344,7 +344,8 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
     }
   }
 
-  const exportSavedBalances = !!billing.data && !billing.loading && !aliasesConflict && tableRows.every(saved)
+  // A failed refresh keeps the last data; export it as balances only when current.
+  const exportSavedBalances = !!billing.data && !billing.loading && !billing.error && !aliasesConflict && tableRows.every(saved)
   const handleDownload = () => {
     if (!tableRows.length) return
     // The CSV carries the amounts the table shows (review answers and manual
@@ -427,6 +428,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
       </section>}
       {(error || actionError || billing.error) && <div className={styles.error} role="alert">{error || actionError || billing.error}</div>}
       {billing.importError && <p role="status">{billing.importError}</p>}
+      <ImportWarning billing={billing} />
       {mergeNotice && <p className={styles.staleNote} role="status">
         {mergeNotice.text}
         {mergeNotice.unlink && <> <button type="button" onClick={() => handleUnlinkAlias(mergeNotice.unlink)}>Unlink from billing</button></>}
@@ -488,7 +490,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
           onTierOverrideChange={onTierOverrideChange}
           lessonOverrides={lessonOverrides}
           onLessonOverrideChange={onLessonOverrideChange}
-          billing={{ ...billing, prepare, aliasesConflict, collectionBlocked: priceReviewNeeded || choicesNeedReview, rowLink }}
+          billing={{ ...billing, prepare, aliasesConflict, collectionBlocked: priceReviewNeeded || choicesNeedReview || billing.importUnconfirmed, rowLink }}
           prepareStatus={Object.fromEntries(tableRows.map(r => [r.student, prepareStatus?.[invoiceKey(shownMonth, r.student)]]))}
           onRowStatusChange={setRowStatus}
           sendBlocked={stale}

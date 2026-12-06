@@ -1,8 +1,9 @@
-import { DURATIONS, PRICE_TIERS, normalizeLegacyPrices } from '../lib/invoicePrices.js'
+import { DURATIONS, PRICE_TIERS, reviewLegacyPrices } from '../lib/invoicePrices.js'
 import { transaction, query, one } from './db.js'
 import { ServiceError } from './serviceError.js'
 import { validateMonth } from '../lib/billing.js'
 import { DEFAULT_SETTINGS } from '../lib/userSettings.js'
+import { record } from '../lib/settingsEdits.js'
 
 const MAX_DOC_BYTES = 256 * 1024
 const MAX_NAME = 160
@@ -29,10 +30,6 @@ function fail(message, status = 400, extra) {
  */
 function isMoney(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1_000_000 && Math.abs(value * 100 - Math.round(value * 100)) < 1e-6
-}
-
-function record(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
 function priceTable(value, complete) {
@@ -97,6 +94,11 @@ function requireSettings(doc) {
       if (range.from && range.until && range.from >= range.until) fail('Invalid student merge range.')
     }
   }
+  const review = doc.price_review
+  if (review != null && (!record(review) || typeof review.reviewed !== 'boolean'
+    || (review.original !== undefined && (!record(review.original) || Object.keys(review.original).some(key => !['default_prices', 'custom_prices'].includes(key))))
+    || !Array.isArray(review.changes) || review.changes.some(change => !record(change) || !Array.isArray(change.path)
+      || change.path.some(part => typeof part !== 'string') || typeof change.from !== 'number' || typeof change.to !== 'number'))) fail('Invalid price review.')
   return doc
 }
 
@@ -121,8 +123,33 @@ function cleanSettings(doc) {
       return ok
     }))
   }
-  const normalized = normalizeLegacyPrices(cleaned)
+  // Rounded prices change charges; every browser must show the review, and
+  // saveMonth refuses invoices until it is acknowledged.
+  const normalized = reviewLegacyPrices(cleaned)
   return { ...normalized, skipped }
+}
+
+/**
+ * The price review a save leaves stored. The review is server-owned: a save
+ * can only add entries for prices it actually rounds (so replaying an old
+ * copy can't bring back an acknowledged review, and a null can't clear one),
+ * merged with the stored review. Only acknowledgePriceReview clears it.
+ * @param {object|null} storedDoc The saved document.
+ * @param {object} doc The incoming document.
+ * @returns {object|null} The price review to store.
+ */
+function nextPriceReview(storedDoc, doc) {
+  const stored = storedDoc?.price_review ?? null
+  const review = doc.price_review
+  const at = (node, path) => path.reduce((value, key) => value?.[key], node)
+  const added = record(review) && !review.reviewed
+    ? review.changes.filter(change => Number(at(doc, change.path)) === change.to && Number(at(storedDoc, change.path)) !== change.to)
+    : []
+  if (!added.length) return stored
+  const paths = new Set(added.map(change => JSON.stringify(change.path)))
+  // Each change keeps its pre-rounding price (`from`), so no copy of the
+  // price tables is needed (pricesBeforeReview).
+  return { changes: [...(stored?.changes ?? []).filter(change => !paths.has(JSON.stringify(change.path))), ...added], reviewed: false }
 }
 
 /**
@@ -156,6 +183,32 @@ function requireChoiceKey({ month, kind, key }) {
   if (!validateMonth(month)) fail('Invalid month.')
   if (!KINDS.includes(kind)) fail('Invalid invoice choice.')
   if (typeof key !== 'string' || !key.trim() || key.length > MAX_NAME * 2) fail('Invalid student name.')
+}
+
+function isOperationId(value) {
+  return typeof value === 'string' && /^[\w-]{1,100}$/.test(value)
+}
+
+/**
+ * Checks a choice operation before it touches the database.
+ * @param {object} input month, kind, key, value, baseRevision and
+ *   operationId.
+ * @returns {void} Throws a 400 when invalid.
+ */
+function requireOperation({ month, kind, key, value, baseRevision, operationId }) {
+  requireChoiceKey({ month, kind, key })
+  if (value !== null) requireChoice(kind, value)
+  if (!isOperationId(operationId)) fail('Reload to edit monthly choices with a current operation ID.')
+  if (baseRevision !== null && (!Number.isSafeInteger(baseRevision) || baseRevision < 0)) fail('Invalid invoice choice revision.')
+}
+
+/**
+ * The details an operation ID is bound to; a replay must match them.
+ * @param {object} choice The queued operation.
+ * @returns {string} Its serialized input.
+ */
+function operationInput({ month, kind, key, value, baseRevision, conflictId, keepSaved, previousOperationId }) {
+  return JSON.stringify([month, kind, key, value, baseRevision, conflictId, keepSaved, previousOperationId])
 }
 
 /**
@@ -227,7 +280,11 @@ export function createSettingsRepository(db) {
     const row = await one(tx, 'SELECT doc,version FROM user_settings WHERE owner_id=?', [owner])
     const choices = await query(tx, 'SELECT month,kind,choice_key,value,revision FROM invoice_choices WHERE owner_id=? ORDER BY month,kind,choice_key', [owner])
     const conflicts = await query(tx, 'SELECT id,month,kind,choice_key,proposed_value FROM invoice_choice_conflicts WHERE owner_id=? AND resolved_at IS NULL ORDER BY id', [owner])
+    // Every change to the conflict list adds an operation or a conflict row,
+    // and triggers count both (009_choice_stamps), so this orders snapshots.
+    const stamp = await one(tx, 'SELECT stamp FROM invoice_choice_stamps WHERE owner_id=?', [owner])
     return {
+      conflictStamp: stamp?.stamp ?? 0,
       conflicts: conflicts.map(c => ({ id: c.id, month: c.month, kind: c.kind, key: c.choice_key, value: JSON.parse(c.proposed_value) })),
       settings: row ? { doc: JSON.parse(row.doc), version: row.version } : null,
       choices: choices.map(c => ({ month: c.month, kind: c.kind, key: c.choice_key, value: JSON.parse(c.value), revision: c.revision })),
@@ -258,6 +315,8 @@ export function createSettingsRepository(db) {
       if ((row?.version ?? 0) !== baseVersion) {
         fail('Settings were changed on another device.', 409, { current: row ? { doc: JSON.parse(row.doc), version: row.version } : null })
       }
+      const review = nextPriceReview(row ? JSON.parse(row.doc) : null, doc)
+      if (review !== null || Object.hasOwn(doc, 'price_review')) doc = { ...doc, price_review: review }
       const version = baseVersion + 1
       await tx.execute(row
         ? { sql: 'UPDATE user_settings SET doc=?,version=?,updated_at=CURRENT_TIMESTAMP WHERE owner_id=?', args: [JSON.stringify(doc), version, owner] }
@@ -270,15 +329,16 @@ export function createSettingsRepository(db) {
    * Saves one per-month choice, or removes it when `value` is null.
    * @param {string} owner The teacher.
    * @param {object} input month, kind, key and value.
-   * @returns {Promise<{saved: boolean}>} Acknowledgement.
+   * @returns {Promise<{saved: boolean}>} Acknowledgement. `stale` marks a
+   *   value that already matched but was not based on the saved revision, so
+   *   a queued successor cannot use that revision.
    */
-  async function writeChoice(tx, owner, { month, kind, key, value, baseRevision, operationId, conflictId, keepSaved, previousOperationId }) {
-    requireChoiceKey({ month, kind, key })
-    if (value !== null) requireChoice(kind, value)
-    if (typeof operationId !== 'string' || !/^[\w-]{1,100}$/.test(operationId)) fail('Reload to edit monthly choices with a current operation ID.')
-    if (baseRevision !== null && (!Number.isSafeInteger(baseRevision) || baseRevision < 0)) fail('Invalid invoice choice revision.')
-    const input = JSON.stringify([month, kind, key, value, baseRevision, conflictId, keepSaved, previousOperationId])
-    const prior = await one(tx, 'SELECT input,outcome FROM invoice_choice_operations WHERE owner_id=? AND operation_id=?', [owner, operationId])
+  async function writeChoice(tx, owner, operation) {
+    // Every refusal below is thrown before the first write, so a caller may
+    // record it with refuseChoice() and continue the transaction.
+    const { month, kind, key, value, baseRevision, operationId, conflictId, keepSaved, previousOperationId } = operation
+    const input = operationInput(operation)
+    const prior = await priorOperation(tx, owner, operationId)
     if (prior) {
       if (prior.input !== input) fail('This choice operation ID belongs to different details.', 409)
       return JSON.parse(prior.outcome)
@@ -289,10 +349,10 @@ export function createSettingsRepository(db) {
     const currentValue = current ? JSON.parse(current.value) : null
     let expected = baseRevision
     if (previousOperationId) {
-      const predecessor = await one(tx, 'SELECT input,outcome FROM invoice_choice_operations WHERE owner_id=? AND operation_id=?', [owner, previousOperationId])
-      if (!predecessor || JSON.stringify(JSON.parse(predecessor.input).slice(0, 3)) !== JSON.stringify([month, kind, key])) fail('Earlier choice edit is still pending.', 409)
+      const predecessor = await priorOperation(tx, owner, previousOperationId)
+      if (!predecessor || JSON.stringify(JSON.parse(predecessor.input).slice(0, 3)) !== JSON.stringify([month, kind, key])) fail('Earlier choice edit is still pending.', 409, { deferred: true })
       const outcome = JSON.parse(predecessor.outcome)
-      expected = outcome.saved ? outcome.choice.revision : -1
+      expected = outcome.saved && !outcome.stale ? outcome.choice.revision : -1
     }
     if (conflictId !== undefined) {
       const conflict = await one(tx, 'SELECT proposed_value FROM invoice_choice_conflicts WHERE owner_id=? AND month=? AND kind=? AND choice_key=? AND id=? AND resolved_at IS NULL', [...address, conflictId])
@@ -303,6 +363,7 @@ export function createSettingsRepository(db) {
     }
     let choice = { month, kind, key, value: currentValue, revision }
     let saved = true
+    let stale = false
     if (!keepSaved && (value !== null || currentValue !== null) && JSON.stringify(value) !== JSON.stringify(currentValue)) {
       if ((expected ?? 0) !== revision) {
         saved = false
@@ -319,13 +380,44 @@ export function createSettingsRepository(db) {
       // A clear of a missing value must also establish a revision.
       choice = { ...choice, revision: 1 }
       await tx.execute({ sql: "INSERT INTO invoice_choices(owner_id,month,kind,choice_key,value,revision) VALUES(?,?,?,?,'null',1)", args: address })
+    } else if (!keepSaved && expected != null && expected !== revision) {
+      // Already matching, but from an outdated or failed predecessor. A null
+      // base (no revision known offline) claims nothing, so it isn't stale.
+      stale = true
     }
-    const outcome = { operationId, saved, choice }
+    return recordOutcome(tx, owner, operationId, input, { operationId, saved, choice, ...(stale ? { stale } : {}) })
+  }
+
+  /**
+   * Records a queued choice the server will never accept, so its replay and
+   * any queued successor get a definite answer instead of a retry.
+   * @param {object} tx The transaction.
+   * @param {string} owner The teacher.
+   * @param {object} choice The refused operation.
+   * @param {string} reason Why it was refused.
+   * @returns {Promise<object>} {operationId, saved: false, refused}.
+   */
+  async function refuseChoice(tx, owner, choice, reason) {
+    const { operationId } = choice
+    const outcome = { operationId, saved: false, refused: reason, choice: null }
+    if (!isOperationId(operationId)) return outcome
+    const input = operationInput(choice)
+    const prior = await priorOperation(tx, owner, operationId)
+    if (prior) return prior.input === input ? JSON.parse(prior.outcome) : outcome
+    return recordOutcome(tx, owner, operationId, input, outcome)
+  }
+
+  async function priorOperation(tx, owner, operationId) {
+    return one(tx, 'SELECT input,outcome FROM invoice_choice_operations WHERE owner_id=? AND operation_id=?', [owner, operationId])
+  }
+
+  async function recordOutcome(tx, owner, operationId, input, outcome) {
     await tx.execute({ sql: 'INSERT INTO invoice_choice_operations(owner_id,operation_id,input,outcome) VALUES(?,?,?,?)', args: [owner, operationId, input, JSON.stringify(outcome)] })
     return outcome
   }
 
   async function setChoice(owner, choice) {
+    requireOperation(choice)
     return transaction(db, async tx => ({
       ...await writeChoice(tx, owner, choice),
       ...await read(tx, owner),
@@ -370,7 +462,21 @@ export function createSettingsRepository(db) {
       if (!Array.isArray(choices) || choices.length > 40) fail('Provide at most 40 queued choice operations.')
       return transaction(db, async tx => {
         const acknowledgements = []
-        for (const choice of choices) acknowledgements.push(await writeChoice(tx, owner, choice))
+        for (const choice of choices) {
+          try {
+            requireOperation(choice ?? {})
+            acknowledgements.push(await writeChoice(tx, owner, choice))
+          } catch (err) {
+            // A refused row would otherwise roll back and block every later
+            // sync. Invalid rows (400) and definite refusals (409: a reused
+            // operation ID, a reviewed conflict) never succeed on a retry. One
+            // whose earlier edit hasn't arrived yet is left unrecorded, so the
+            // browser sends it again after that edit.
+            if (!(err instanceof ServiceError) || ![400, 409].includes(err.status)) throw err
+            if (err.deferred) acknowledgements.push({ operationId: choice.operationId, saved: false, deferred: true, choice: null })
+            else acknowledgements.push(await refuseChoice(tx, owner, choice ?? {}, err.message))
+          }
+        }
         return { acknowledgements, skipped: 0, ...await read(tx, owner) }
       })
     }
@@ -381,5 +487,28 @@ export function createSettingsRepository(db) {
     })
   }
 
-  return { getAll, saveSettings, setChoice, importLocal, mergeChoices }
+  /**
+   * Clears the price review that blocks invoices, once the teacher has
+   * reviewed exactly the changes stored.
+   * @param {string} owner The teacher.
+   * @param {object} input review (the price_review the teacher saw).
+   * @returns {Promise<{doc: object, version: number}>} The saved copy; a
+   *   changed review throws 409 with the current copy.
+   */
+  async function acknowledgePriceReview(owner, { review }) {
+    return transaction(db, async tx => {
+      const row = await one(tx, 'SELECT doc,version FROM user_settings WHERE owner_id=?', [owner])
+      if (!row) fail('Settings not found.', 404)
+      const doc = JSON.parse(row.doc)
+      if (doc.price_review == null) return { doc, version: row.version }
+      if (JSON.stringify(doc.price_review) !== JSON.stringify(review)) {
+        fail('The price changes to review have changed. Review them again.', 409, { current: { doc, version: row.version } })
+      }
+      const next = { doc: { ...doc, price_review: null }, version: row.version + 1 }
+      await tx.execute({ sql: 'UPDATE user_settings SET doc=?,version=?,updated_at=CURRENT_TIMESTAMP WHERE owner_id=?', args: [JSON.stringify(next.doc), next.version, owner] })
+      return next
+    })
+  }
+
+  return { getAll, saveSettings, setChoice, importLocal, mergeChoices, acknowledgePriceReview }
 }

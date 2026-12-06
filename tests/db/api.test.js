@@ -171,7 +171,7 @@ test('settings endpoint needs a Google sign-in for the same account, but not liv
   assert.equal(stale.statusCode, 409)
   assert.deepEqual(stale.body.current, { doc: { default_message: 'שלום' }, version: 1 })
   const read = await invoke(settings, { method: 'GET', headers })
-  assert.deepEqual(read.body, { settings: { doc: { default_message: 'שלום' }, version: 1 }, choices: [], conflicts: [] })
+  assert.deepEqual(read.body, { settings: { doc: { default_message: 'שלום' }, version: 1 }, choices: [], conflicts: [], conflictStamp: 0 })
   const edit = { month: '2026-08', kind: 'excluded', key: 'Dana', baseRevision: 0, operationId: 'first-operation', value: true }
   assert.equal((await invoke(settings, { headers, body: { ...edit, action: 'setChoice' } })).body.choice.revision, 1)
   const clear = { ...edit, baseRevision: 1, operationId: 'clear-operation', value: null }

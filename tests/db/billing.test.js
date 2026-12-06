@@ -7,6 +7,7 @@ import { createDatabase, one, query } from '../../src/api/db.js'
 import { migrate } from '../../src/api/migrations.js'
 import { readMigrations } from '../../scripts/migrate.js'
 import { createBillingRepository } from '../../src/api/billingRepository.js'
+import { createSettingsRepository } from '../../src/api/settingsRepository.js'
 import { createPaymentEvents } from '../../src/api/paymentEvents.js'
 import { prepareDurableLink, prepareDurableBatch, presentBilling } from '../../src/api/durablePaymentService.js'
 import { readPaymentLink } from '../../src/lib/payRedirect.js'
@@ -78,6 +79,121 @@ test('upgrading schema 004 preserves the primary result, surviving conflict and 
   assert.deepEqual(student.request.processIds, [result.processId, secondary.processId])
   assert.equal(student.remainingAgorot, 30000)
   assert.equal((await one(db, 'SELECT snapshot FROM invoices')).snapshot, '{"version":1}')
+})
+
+test('upgrading schema 004 reopens a cancelled request whose conflicting process was never reviewed', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lesson-ledger-upgrade-'))
+  const db = createDatabase({ url: `file:${join(directory, 'billing.db')}` })
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
+  const migrations = await readMigrations()
+  await migrate(db, migrations.slice(0, 4))
+  await db.execute({ sql: 'INSERT INTO students(id,owner_id,display_name,revision) VALUES(?,?,?,1)', args: ['legacy-student', owner, 'Alice Smith'] })
+  const secondary = { ...result, processId: 'legacy-secondary', link: 'https://pay.example/secondary' }
+  await db.execute({
+    sql: `INSERT INTO payment_requests(id,owner_id,student_id,request_id,payload_hash,snapshot,revision,amount_agorot,month,state,resolution,environment,merchant,process_id,process_token,url,conflict_result)
+      VALUES(?,?,?,?,?,?,?,?,?,'cancelled',?,?,?,?,?,?,?)`,
+    args: ['legacy-request', owner, 'legacy-student', 'client-request', 'hash', '[]', 1, 30000, '2026-08', 'Closed the link in Grow', options.environment, options.merchant, result.processId, result.processToken, result.link, JSON.stringify(secondary)],
+  })
+  await migrate(db, migrations)
+  const rows = await query(db, 'SELECT process_id,evidence,reviewed_at FROM payment_request_results ORDER BY id')
+  assert.equal(rows.find(row => row.process_id === result.processId).evidence, 'Closed the link in Grow')
+  const conflict = rows.find(row => row.process_id === secondary.processId)
+  assert.equal(conflict.evidence, null)
+  assert.equal(conflict.reviewed_at, null)
+  const repo = createBillingRepository(db, options)
+  let [student] = (await repo.getBilling(owner, '2026-08')).students
+  assert.match(student.hold, /Conflicting/)
+  const [review] = student.reviewRequests
+  assert.deepEqual(review.processIds, [secondary.processId])
+  // An old tab replaying the original close doesn't review the new process.
+  await repo.closeRequest(owner, { requestId: review.id, revision: student.revision, month: '2026-08', evidence: 'Closed the link in Grow', providerClosed: true, dispatchSettled: true })
+  assert.equal((await repo.getBilling(owner, '2026-08')).students[0].reviewRequests.length, 1)
+  await repo.closeRequest(owner, { requestId: review.id, resultId: review.results[0].id, revision: student.revision, month: '2026-08', evidence: 'Closed the second link in Grow', providerClosed: true, dispatchSettled: true })
+  ;[student] = (await repo.getBilling(owner, '2026-08')).students
+  assert.equal(student.reviewRequests.length, 0)
+  assert.equal(student.hold, null)
+  // The original close keeps its evidence, so replaying it still matches.
+  assert.equal((await one(db, 'SELECT resolution FROM payment_requests')).resolution, 'Closed the link in Grow')
+  await repo.closeRequest(owner, { requestId: review.id, revision: student.revision, month: '2026-08', evidence: 'Closed the link in Grow', providerClosed: true, dispatchSettled: true })
+})
+
+test('upgrading reopens a completed request whose conflicting process was never reviewed', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lesson-ledger-upgrade-'))
+  const db = createDatabase({ url: `file:${join(directory, 'billing.db')}` })
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
+  const migrations = await readMigrations()
+  await migrate(db, migrations.slice(0, 4))
+  await db.execute({ sql: 'INSERT INTO students(id,owner_id,display_name,revision) VALUES(?,?,?,1)', args: ['legacy-student', owner, 'Alice Smith'] })
+  const secondary = { ...result, processId: 'legacy-secondary', link: 'https://pay.example/secondary' }
+  await db.execute({
+    sql: `INSERT INTO payment_requests(id,owner_id,student_id,request_id,payload_hash,snapshot,revision,amount_agorot,month,state,resolution,environment,merchant,process_id,process_token,url,conflict_result)
+      VALUES(?,?,?,?,?,?,?,?,?,'completed',?,?,?,?,?,?,?)`,
+    args: ['legacy-request', owner, 'legacy-student', 'client-request', 'hash', '[]', 1, 30000, '2026-08', 'Paid in Grow', options.environment, options.merchant, result.processId, result.processToken, result.link, JSON.stringify(secondary)],
+  })
+  await migrate(db, migrations)
+  const repo = createBillingRepository(db, options)
+  const [student] = (await repo.getBilling(owner, '2026-08')).students
+  assert.match(student.hold, /Conflicting/)
+  assert.deepEqual(student.reviewRequests.map(review => review.processIds), [[secondary.processId]])
+})
+
+test('reviewing a stray process on a paid request keeps it completed with its confirmation', async t => {
+  const { repo, events, db } = await setup(t)
+  let s = await save(repo)
+  const request = await ready(repo, s)
+  await events.receive(notification(), { authenticated: true })
+  const event = await one(db, 'SELECT id FROM payment_events')
+  await repo.confirmEvent(owner, { eventId: event.id, month: '2026-08', evidence: 'Verified payment in Grow dashboard' })
+  // A late Make retry creates a second Grow process for the paid request.
+  await repo.completeRequest(request.id, { ...result, processId: 'stray-process', link: 'https://pay.example/stray' })
+  ;[s] = (await repo.getBilling(owner, '2026-08')).students
+  const [review] = s.reviewRequests
+  await repo.closeRequest(owner, { requestId: review.id, resultId: review.results[0].id, revision: s.revision, month: '2026-08', evidence: 'Closed the stray link in Grow', providerClosed: true, dispatchSettled: true })
+  const row = await one(db, 'SELECT state,resolution FROM payment_requests WHERE id=?', [request.id])
+  assert.deepEqual({ ...row }, { state: 'completed', resolution: 'Verified payment in Grow dashboard' })
+})
+
+test('an unacknowledged price review also blocks adjusting a saved charge', async t => {
+  const { repo, db } = await setup(t)
+  const s = await save(repo)
+  await createSettingsRepository(db).importLocal(owner, { settings: { default_prices: { regular: { 60: 100.666, 45: 95, 30: 80 }, non_regular: { 60: 120, 45: 100, 30: 90 } } } })
+  await assert.rejects(repo.adjustInvoice(owner, { invoiceId: s.invoices[0].id, actionId: crypto.randomUUID(), revision: s.revision, month: '2026-08', chargeAgorot: 30200, evidence: 'Rounded rate applied' }), /imported price changes/)
+})
+
+test('a reopened request with every process already reviewed can still be closed', async t => {
+  const { repo, db } = await setup(t)
+  let s = await save(repo)
+  const request = await ready(repo, s)
+  s = (await repo.getBilling(owner, '2026-08')).students[0]
+  await repo.closeRequest(owner, { requestId: request.id, revision: s.revision, month: '2026-08', evidence: 'Closed the link in Grow', providerClosed: true, dispatchSettled: true })
+  // A shared process reopens it without adding a result of its own.
+  await db.execute({ sql: "UPDATE payment_requests SET state='needs_review' WHERE id=?", args: [request.id] })
+  s = (await repo.getBilling(owner, '2026-08')).students[0]
+  await repo.closeRequest(owner, { requestId: request.id, revision: s.revision, month: '2026-08', evidence: 'Shared process reconciled in Grow', providerClosed: true, dispatchSettled: true })
+  assert.equal((await one(db, 'SELECT state FROM payment_requests WHERE id=?', [request.id])).state, 'cancelled')
+})
+
+test('a price review imported in one browser blocks invoices from any browser until acknowledged', async t => {
+  const { repo, db } = await setup(t)
+  const settings = createSettingsRepository(db)
+  const legacy = { default_prices: { regular: { 60: 100.666, 45: 95, 30: 80 }, non_regular: { 60: 120, 45: 100, 30: 90 } } }
+  const imported = await settings.importLocal(owner, { settings: legacy })
+  assert.deepEqual(imported.settings.doc.price_review.changes.map(change => change.to), [100.67])
+  assert.equal(imported.settings.doc.price_review.changes[0].from, 100.666)
+  assert.equal(imported.settings.doc.price_review.original, undefined)
+  // A second browser has no local record of the review; the server still refuses.
+  await assert.rejects(repo.saveMonth(owner, { month: '2026-08', entries: [{ student: 'Alice Smith', chargeAgorot: 30000, version: null }] }), /imported price changes/)
+  const { settings: current } = await settings.getAll(owner)
+  // Ordinary saves can't clear it, whether they omit the key or send null.
+  const older = { ...current.doc }
+  delete older.price_review
+  let kept = await settings.saveSettings(owner, { doc: older, baseVersion: current.version })
+  kept = await settings.saveSettings(owner, { doc: { ...current.doc, price_review: null }, baseVersion: kept.version })
+  assert.deepEqual(kept.doc.price_review, current.doc.price_review)
+  await assert.rejects(save(repo), /imported price changes/)
+  await assert.rejects(settings.acknowledgePriceReview(owner, { review: { ...current.doc.price_review, changes: [] } }), /changed/)
+  await settings.acknowledgePriceReview(owner, { review: current.doc.price_review })
+  assert.equal((await save(repo)).currentAgorot, 30000)
 })
 
 test('partial payments carry once across months and never create a duplicated charge', async t => {
@@ -279,6 +395,18 @@ test('legacy links import idempotently without establishing debt and block colle
   assert.equal((await repo.getBilling(owner, '2026-08')).students[0].hold, null)
 })
 
+test('a legacy import skips entries it can never store and imports the rest', async t => {
+  const { repo } = await setup(t)
+  const good = { student: 'Alice Smith', month: '2026-07', link: 'https://pay.example/old', amountAgorot: 50000 }
+  const result = await repo.importLegacy(owner, { month: '2026-08', entries: [
+    { ...good, student: '   ' }, good, { ...good, link: 'http://pay.example/old' }, { ...good, amountAgorot: null }, { ...good, student: 'x'.repeat(161) }, null,
+  ] })
+  assert.equal(result.imported, 1)
+  assert.deepEqual(result.skipped, [0, 2, 3, 4, 5])
+  assert.deepEqual(result.entryIds.map(id => id === null), [true, false, true, true, true, true])
+  assert.equal((await repo.getBilling(owner, '2026-08')).students[0].legacy.length, 1)
+})
+
 test('approval replays encrypted payload, purges only after success, and retains ledger evidence', async t => {
   let clock = Date.now()
   const calls = []
@@ -403,7 +531,8 @@ test('a late provider result after a reviewed cancellation holds collection, eve
   assert.equal(s.request.reusable, false)
   await assert.rejects(repo.claimRequest(owner, input(s)), /stale|Conflicting/)
   assert.equal(s.reviewRequests[0].id, old.id)
-  await repo.closeRequest(owner, { requestId: old.id, revision: s.revision, month: '2026-08', providerClosed: true, dispatchSettled: true, evidence: 'Unexpected late link checked and closed in Grow; Make execution finished' })
+  await assert.rejects(repo.closeRequest(owner, { requestId: old.id, revision: s.revision, month: '2026-08', providerClosed: true, dispatchSettled: true, evidence: 'Unexpected late link checked and closed in Grow; Make execution finished' }), /each Grow process/)
+  await repo.closeRequest(owner, { requestId: old.id, resultId: s.reviewRequests[0].results[0].id, revision: s.revision, month: '2026-08', providerClosed: true, dispatchSettled: true, evidence: 'Unexpected late link checked and closed in Grow; Make execution finished' })
   assert.equal((await repo.getBilling(owner, '2026-08')).students[0].hold, null)
 })
 

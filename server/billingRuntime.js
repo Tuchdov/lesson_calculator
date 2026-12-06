@@ -17,7 +17,7 @@ export function config() {
   }
 }
 // The minimum schema this code needs (db/migrations).
-const REQUIRED_SCHEMA = [1, 2, 3, 4, 5, 6, 7]
+const REQUIRED_SCHEMA = [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 /**
  * The database, once its migrations support this code. Settings need only this;

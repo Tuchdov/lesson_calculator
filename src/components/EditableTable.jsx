@@ -588,6 +588,9 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
                       className={styles.priceInput}
                       value={draft?.[d] ?? prices[d]}
                       onChange={e => setDraft(prev => ({ ...prev, [d]: e.target.value }))}
+                      // Locked while saving, so a later edit can't be dropped when the save closes the editor.
+                      // Read-only rather than disabled keeps keyboard focus if the save fails.
+                      readOnly={savingPrice}
                       autoFocus
                     />
                   : <span
@@ -635,8 +638,8 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
           ) : editing ? (
             <div className={styles.amountEditRow}>
               <span className={styles.amountValue}>₪{roundedAmount}</span>
-              <button className={styles.miniSave} onClick={handleSave} title="Save price" disabled={savingPrice}>✓</button>
-              <button className={styles.miniCancel} onClick={() => { setEditing(false); setPriceError(null) }} title="Cancel" disabled={savingPrice}>✕</button>
+              <button className={styles.miniSave} onClick={handleSave} title="Save price" aria-disabled={savingPrice}>✓</button>
+              <button className={styles.miniCancel} onClick={() => { if (savingPrice) return; setEditing(false); setPriceError(null) }} title="Cancel" aria-disabled={savingPrice}>✕</button>
               {priceError && <span role="alert" className={styles.phoneErrorMsg}>{priceError}</span>}
             </div>
           ) : (

@@ -1,4 +1,4 @@
-function record(value) {
+export function record(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 

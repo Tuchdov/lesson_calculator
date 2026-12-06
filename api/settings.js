@@ -15,6 +15,7 @@ export default endpoint(['GET', 'POST'], async req => {
     setChoice: settings.setChoice,
     importLocal: settings.importLocal,
     mergeChoices: settings.mergeChoices,
+    acknowledgePriceReview: settings.acknowledgePriceReview,
   }
   if (!Object.hasOwn(actions, req.body?.action)) throw new ServiceError(400, 'Unknown settings action.')
   return actions[req.body.action](owner, req.body)

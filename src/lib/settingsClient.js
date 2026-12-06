@@ -55,6 +55,19 @@ export function saveRemoteSettings(getAccessToken, owner, settings, baseVersion,
 }
 
 /**
+ * Clears the account's price review after the teacher checked it. A review
+ * that changed since throws with `status` 409 and the newer copy on
+ * `body.current`.
+ * @param {Function} getAccessToken Supplies a valid Google access token.
+ * @param {string} owner The signed-in account.
+ * @param {object} review The price_review the teacher saw.
+ * @returns {Promise<{doc: object, version: number}>} The saved copy.
+ */
+export function acknowledgeRemotePriceReview(getAccessToken, owner, review) {
+  return billingRequest(getAccessToken, PATH, { action: 'acknowledgePriceReview', review }, { owner }).then(requireSaved)
+}
+
+/**
  * Saves one per-month choice, or clears it with a null value.
  * @param {Function} getAccessToken Supplies a valid Google access token.
  * @param {string} owner The signed-in account.

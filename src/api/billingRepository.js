@@ -78,6 +78,16 @@ function calculationSnapshot(entry) {
   return snapshot
 }
 /**
+ * A normalized student name as aliases store it.
+ * @param {string} name The name.
+ * @returns {string} It, unchanged; throws a 400 otherwise.
+ */
+function requireAliasName(name) {
+  if (!name || name.length > 160) fail('Invalid student name.', 400)
+  return name
+}
+
+/**
  * Accepts only a "YYYY-MM" billing month.
  * @param {*} month The month from the request.
  * @returns {string} It, unchanged; throws a 400 otherwise.
@@ -138,6 +148,17 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     await tx.execute({ sql: 'UPDATE students SET revision=revision+1 WHERE id=?', args: [studentId] })
   }
   /**
+   * Refuses charges while the account's rounded prices await acknowledgement
+   * (settingsRepository price_review), whichever client sends them.
+   * @param {object} tx The transaction.
+   * @param {string} owner The teacher.
+   * @returns {Promise<void>}
+   */
+  async function requireReviewedPrices(tx, owner) {
+    const review = await one(tx, "SELECT json_extract(doc,'$.price_review.reviewed') AS reviewed FROM user_settings WHERE owner_id=? AND json_type(doc,'$.price_review')='object'", [owner])
+    if (review && !review.reviewed) fail('Review the imported price changes before issuing these invoices.')
+  }
+  /**
    * Recomputes why collection is paused for a student (an unconfirmed report,
    * unapplied credit, a conflicting link result or an unreviewed historical
    * link), or clears it.
@@ -173,7 +194,7 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
    * @returns {object} The student row.
    */
   function importedStudent(owner, name, aliases, statements) {
-    if (!name || name.length > 160) fail('Invalid student name.', 400)
+    requireAliasName(name)
     if (aliases.has(name)) return aliases.get(name)
     const row = { id: id(), display_name: name, revision: 0 }
     statements.push({ sql: 'INSERT INTO students(id,owner_id,display_name) VALUES(?,?,?)', args: [row.id, owner, name] })
@@ -324,6 +345,7 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
           return
         }
       }
+      await requireReviewedPrices(tx, owner)
       const aliases = await aliasMap(tx, owner)
       const choiceConflicts = await query(tx, 'SELECT kind,choice_key FROM invoice_choice_conflicts WHERE owner_id=? AND month=? AND resolved_at IS NULL', [owner, month])
       const resolved = new Set(names.map(name => aliases.get(name)?.id).filter(Boolean))
@@ -589,6 +611,12 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       } else if (['completed', 'cancelled'].includes(r.state)) {
         if (r.state === 'cancelled' && r.resolution !== evidence) fail('This request was already closed with different evidence.')
         return
+      } else if (r.resolution != null && await one(tx, 'SELECT id FROM payment_request_results WHERE request_id=? AND reviewed_at IS NULL LIMIT 1', [r.id])) {
+        // Reopened after a close with a new process: that process is closed
+        // by its result ID. Without one, this is only a replay of the earlier
+        // close (an old tab's retry), which must not review the new process.
+        if (r.resolution === evidence) return
+        fail('Review each Grow process before releasing this request.')
       }
       await student(tx, owner, r.student_id, input.revision)
       const results = await query(tx, 'SELECT id FROM payment_request_results WHERE request_id=? AND reviewed_at IS NULL', [r.id])
@@ -598,7 +626,11 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
         await tx.execute({ sql: 'UPDATE payment_request_results SET evidence=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?', args: [evidence, owner, reviewId] })
       }
       if (results.length <= 1) {
-        await tx.execute({ sql: "UPDATE payment_requests SET state='cancelled',holds_slot=0,resolution=?,review_reason=NULL WHERE id=?", args: [evidence, r.id] })
+        // A paid request reopened for a stray process stays completed. A
+        // reopened request keeps its original resolution, so replaying its
+        // first close still matches.
+        const paid = await one(tx, 'SELECT id FROM payment_balances WHERE request_id=? AND net_agorot>0 LIMIT 1', [r.id])
+        await tx.execute({ sql: 'UPDATE payment_requests SET state=?,holds_slot=0,resolution=COALESCE(resolution,?),review_reason=NULL WHERE id=?', args: [paid ? 'completed' : 'cancelled', evidence, r.id] })
       }
       await updateRevision(tx, r.student_id)
       await refreshHold(tx, r.student_id)
@@ -692,6 +724,8 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
         if (previous.invoice_id !== input.invoiceId || previous.reason !== reason || previous.target_agorot !== input.chargeAgorot) fail('Adjustment action ID was reused.')
         return
       }
+      // After the replay check, so a retry of an applied adjustment succeeds.
+      await requireReviewedPrices(tx, owner)
       const bill = await one(tx, 'SELECT * FROM invoice_balances WHERE owner_id=? AND id=?', [owner, input.invoiceId])
       if (!bill) fail('Invoice not found.', 404)
       await student(tx, owner, bill.student_id, input.revision)
@@ -791,17 +825,34 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
    * @param {string} owner The teacher.
    * @param {object} input month and entries (month, student, link,
    *   amountAgorot).
-   * @returns {Promise<{imported: number}>} How many were read.
+   * Entries that can never be stored are skipped, not refused, so one bad
+   * leftover can't block the browser's import (and collection) forever.
+   * @returns {Promise<{imported: number, entryIds: Array<string|null>, skipped: number[]}>}
+   *   How many were read, each entry's ID (null when skipped) and the
+   *   skipped entries' indexes.
    */
   async function importLegacy(owner, input) {
     monthKey(input.month)
     if (!Array.isArray(input.entries) || input.entries.length > 500) fail('Provide at most 500 historical links.', 400)
     const entries = []
-    for (const entry of input.entries) {
-      monthKey(entry.month)
-      requireMoney(entry.amountAgorot)
-      if (typeof entry.link !== 'string' || !entry.link.startsWith('https://') || entry.link.length > 2000) fail('Invalid historical link.', 400)
-      entries.push({ ...entry, id: await digest([owner, normalizeAlias(entry.student), entry.month, entry.link, entry.amountAgorot]) })
+    const entryIds = []
+    const skipped = []
+    for (const [index, entry] of input.entries.entries()) {
+      const name = normalizeAlias(entry?.student)
+      try {
+        monthKey(entry?.month)
+        requireMoney(entry?.amountAgorot)
+        requireAliasName(name)
+        if (typeof entry?.link !== 'string' || !entry.link.startsWith('https://') || entry.link.length > 2000) fail('Invalid historical link.', 400)
+      } catch (err) {
+        if (!(err instanceof ServiceError) || err.status !== 400) throw err
+        skipped.push(index)
+        entryIds.push(null)
+        continue
+      }
+      const id = await digest([owner, name, entry.month, entry.link, entry.amountAgorot])
+      entries.push({ ...entry, id })
+      entryIds.push(id)
     }
     await transaction(db, async tx => {
       const aliases = await aliasMap(tx, owner)
@@ -816,7 +867,7 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       }
       if (statements.length) await tx.batch(statements)
     })
-    return { imported: entries.length, entryIds: entries.map(entry => entry.id) }
+    return { imported: entries.length, entryIds, skipped }
   }
   /**
    * Clears a historical link's hold after the teacher checked it in Grow.

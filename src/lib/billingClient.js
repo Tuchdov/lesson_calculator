@@ -11,9 +11,13 @@ import { sha256Hex } from './userSettings.js'
  *   error, its `status` and the response `body`.
  */
 export async function billingRequest(getAccessToken, path, body, { signal, owner } = {}) {
-  if (!owner) throw new Error('Sign in to load Billing.')
-  const token = await getAccessToken()
-  if (signal?.aborted) throw new DOMException('Request cancelled.', 'AbortError')
+  // `notSent` marks a failure before the request left, so it can't have applied.
+  if (!owner) throw Object.assign(new Error('Sign in to load Billing.'), { notSent: true })
+  let token
+  try { token = await getAccessToken() } catch (err) {
+    throw Object.assign(err instanceof Error ? err : new Error('Sign in again to continue.', { cause: err }), { notSent: true })
+  }
+  if (signal?.aborted) throw Object.assign(new DOMException('Request cancelled.', 'AbortError'), { notSent: true })
   const response = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST', signal,
     headers: { Authorization: `Bearer ${token}`, 'X-Billing-Owner': owner, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },

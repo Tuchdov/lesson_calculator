@@ -8,6 +8,7 @@ import { AttentionPanel } from './AttentionPanel.jsx'
 import { BillingActions } from './BillingActions.jsx'
 import { StatusChip } from './StatusChip.jsx'
 import styles from './PaymentsPage.module.css'
+import { ImportWarning } from './ImportWarning.jsx'
 
 const P = COPY.payments
 const FILTERS = ['action', 'paid', 'all']
@@ -158,6 +159,7 @@ export function PaymentsPage({ billing, month, onMonthChange, customerDetails, o
         )}
 
         {billing.importError && <p role="status">{billing.importError}</p>}
+        <ImportWarning billing={billing} />
         {showAttention && notices > 0 && <div id="attention"><AttentionPanel billing={freshBilling} onReview={review} /></div>}
 
         {data && anyBilled && summary.unbilled > 0 && (
@@ -322,7 +324,7 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
         <tr className={styles.panelRow}>
           <td colSpan={4}>
             <div id={panelId} ref={panelRef} className={styles.panel} onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }}>
-              {open === 'pay' && <MarkPaidForm student={student} billing={billing} onDone={onClose} onRecorded={onRecorded} onMore={() => onOpen(student.id, 'review')} />}
+              {open === 'pay' && <MarkPaidForm student={student} billing={billing} paused={paused} onDone={onClose} onRecorded={onRecorded} onMore={() => onOpen(student.id, 'review')} />}
               {open === 'remind' && <RemindFallback key={message} message={message} onClose={onClose} paused={stale || paused} />}
               {open === 'phone' && <PhoneForm student={student} onSave={onCustomerDetailChange} onDone={onClose} />}
               {open === 'review' && <BillingActions student={student} billing={billing} previewCharge={student.currentAgorot} defaultOpen />}
@@ -338,10 +340,11 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
 /**
  * Records cash or a bank transfer the teacher received. The amount starts at
  * what is owed and can be lowered for a part payment.
- * @param {object} props student, billing, onDone, onRecorded and onMore.
+ * @param {object} props student, billing, paused (recording is off: preview
+ *   or recovery mode), onDone, onRecorded and onMore.
  * @returns {import('react').ReactNode} The form.
  */
-function MarkPaidForm({ student, billing, onDone, onRecorded, onMore }) {
+function MarkPaidForm({ student, billing, paused, onDone, onRecorded, onMore }) {
   const [source, setSource] = useState('cash')
   const [amount, setAmount] = useState(formatMoney(student.remainingAgorot))
   const [busy, setBusy] = useState(false)
@@ -350,7 +353,8 @@ function MarkPaidForm({ student, billing, onDone, onRecorded, onMore }) {
   const [reviewed, setReviewed] = useState(() => ({ revision: student.revision, actionId: crypto.randomUUID() }))
   const [refused, setRefused] = useState(false)
   const changed = refused || reviewed.revision !== student.revision
-  const stale = billing.loading || !!billing.error
+  // A refresh can pause recording while the form is open.
+  const stale = billing.loading || !!billing.error || paused
   let amountAgorot = null
   try { amountAgorot = toAgorot(amount) } catch { /* shown on submit */ }
   const label = amountAgorot ? formatShekels(amountAgorot) : '…'

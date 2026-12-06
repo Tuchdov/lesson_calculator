@@ -28,3 +28,25 @@ describe('SettingsPage payment link photo', () => {
     expect(screen.getByAltText('Payment link photo').getAttribute('src')).toBe(NEW)
   })
 })
+
+describe('SettingsPage default prices', () => {
+  // Value: protects=a price saved on another device survives this device's next save; fails_when=the visible price table is kept whole after a rebased save; why_new=found in PR review; seam=onSave
+  it('adopts another device’s price while keeping a price edited during the save', async () => {
+    const tiers = { regular: { '60': 100, '45': 80, '30': 70 }, non_regular: { '60': 120, '45': 100, '30': 90 } }
+    const pending = deferred()
+    const onSave = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({})
+    render(createElement(SettingsPage, { config, settings: { default_prices: tiers }, onSave, getAccessToken: vi.fn() }))
+    const [, fortyFive, sixty] = screen.getAllByRole('spinbutton')
+
+    fireEvent.change(sixty, { target: { value: '110' } })
+    await act(async () => { fireEvent.click(screen.getByText('Save settings')) })
+    fireEvent.change(sixty, { target: { value: '120' } })
+    // The save was rebased onto another device's 45-minute price.
+    await act(async () => { pending.resolve({ doc: { default_prices: { ...tiers, regular: { '60': 110, '45': 90, '30': 70 } } }, version: 2 }) })
+
+    expect(sixty.value).toBe('120')
+    expect(fortyFive.value).toBe('90')
+    await act(async () => { fireEvent.click(screen.getByText('Save settings')) })
+    expect(onSave.mock.calls[1][0].default_prices.regular).toEqual({ '60': 120, '45': 90, '30': 70 })
+  })
+})

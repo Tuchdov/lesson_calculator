@@ -251,3 +251,16 @@ Deno.test('splitExcluded: a student left out of the month is found under any spe
   assertEquals(kept.map(r => r.student), ['Gil'])
   assertEquals(removed.map(r => r.student), ['Dana (mom Rina)'])
 })
+
+Deno.test('pricesBeforeReview: restores each rounded price to its earlier value', async () => {
+  const { pricesBeforeReview } = await import('../src/lib/invoicePrices.js')
+  const review = { changes: [{ path: ['default_prices', 'regular', '60'], from: 100.666, to: 100.67 }, { path: ['custom_prices', 'Dana', '45'], from: 95.005, to: 95.01 }], reviewed: false }
+  const before = pricesBeforeReview(review, {
+    default_prices: { regular: { 60: 100.67, 45: 95, 30: 80 } },
+    custom_prices: { Dana: { 60: 200, 45: 95.01, 30: 100 }, Noa: { 60: 150, 45: 120, 30: 90 } },
+  })
+  assertEquals(before, {
+    default_prices: { regular: { 60: 100.666, 45: 95, 30: 80 } },
+    custom_prices: { Dana: { 60: 200, 45: 95.005, 30: 100 }, Noa: { 60: 150, 45: 120, 30: 90 } },
+  })
+})

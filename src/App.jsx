@@ -101,8 +101,9 @@ export default function App() {
   }, [userEmail])
 
   // Once settings are synced, the saved choices replace this browser's copies
-  // (which stay as the offline cache). `choices` is null until then, and stays
-  // null when the server can't be reached.
+  // (which stay as the offline cache). `choices` is null until then. When the
+  // server can't be reached it stays null, unless edits wait in the outbox:
+  // then it is the cache with those edits applied.
   useEffect(() => {
     if (!userEmail || !choices) return
     const maps = choicesToMaps(choices)

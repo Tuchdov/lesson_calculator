@@ -25,7 +25,7 @@ function operation(row, baseRevision = 0) {
 
 test('settings save with a version and refuse an outdated copy', async t => {
   const { repo } = await setup(t)
-  assert.deepEqual(await repo.getAll(owner), { settings: null, choices: [], conflicts: [] })
+  assert.deepEqual(await repo.getAll(owner), { settings: null, choices: [], conflicts: [], conflictStamp: 0 })
   const first = await repo.saveSettings(owner, { doc, baseVersion: 0 })
   assert.equal(first.version, 1)
   await repo.saveSettings(owner, { doc: { ...doc, default_message: 'newer' }, baseVersion: 1 })
@@ -76,7 +76,9 @@ test('fixed review amounts require money without boolean or null coercion on eve
   for (const amount of invalid) {
     const choice = { ...row, value: { mode: 'fixed', amount } }
     await assert.rejects(repo.setChoice(owner, operation(choice)), err => err.status === 400)
-    await assert.rejects(repo.mergeChoices(owner, { choices: [operation(choice)], overwrite: true }), err => err.status === 400)
+    const queued = operation(choice)
+    const merged = await repo.mergeChoices(owner, { choices: [queued], overwrite: true })
+    assert.deepEqual(merged.acknowledgements, [{ operationId: queued.operationId, saved: false, refused: 'Invalid invoice choice.', choice: null }])
   }
   const imported = await repo.importLocal(owner, { settings: doc, choices: invalid.map(amount => ({ ...row, value: { mode: 'fixed', amount } })) })
   assert.equal(imported.skipped, invalid.length)
@@ -182,6 +184,91 @@ test('a stale offline chain cannot overwrite a newer clear and exact replays pre
   assert.equal(result.choices[0].revision, 5)
 })
 
+test('a refused queued choice gets a terminal answer while valid choices in its batch still sync', async t => {
+  const { repo } = await setup(t)
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  await repo.setChoice(owner, operation({ ...row, value: 100 }))
+  const refused = operation({ ...row, value: 1.234 }, 1)
+  const after = operation({ ...row, value: 150, previousOperationId: refused.operationId }, 1)
+  const other = operation({ month: '2026-11', kind: 'amount', key: 'Noa', value: 50 })
+  const batch = [refused, after, other]
+  let result = await repo.mergeChoices(owner, { choices: batch, overwrite: true })
+  assert.deepEqual(result.acknowledgements.map(a => [a.saved, !!a.refused]), [[false, true], [false, false], [true, false]])
+  assert.deepEqual(result.choices.map(c => [c.key, c.value]), [['Dana', 100], ['Noa', 50]])
+  assert.deepEqual(result.conflicts.map(c => c.value), [150])
+  const stamp = result.conflictStamp
+  result = await repo.mergeChoices(owner, { choices: batch, overwrite: true })
+  assert.deepEqual(result.acknowledgements.map(a => [a.saved, !!a.refused]), [[false, true], [false, false], [true, false]])
+  assert.equal(result.conflictStamp, stamp)
+})
+
+test('a reused operation ID is refused and an early successor deferred, without rolling back their batch', async t => {
+  const { repo } = await setup(t)
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  const first = operation({ ...row, value: 100 })
+  await repo.setChoice(owner, first)
+  const reused = { ...first, value: 120 }
+  const orphan = operation({ ...row, value: 150, previousOperationId: 'never-recorded' }, 1)
+  const other = operation({ month: '2026-11', kind: 'amount', key: 'Noa', value: 50 })
+  const result = await repo.mergeChoices(owner, { choices: [reused, orphan, other], overwrite: true })
+  assert.deepEqual(result.acknowledgements.map(a => [a.saved, !!a.refused, !!a.deferred]), [[false, true, false], [false, false, true], [true, false, false]])
+  assert.match(result.acknowledgements[0].refused, /different details/)
+  // The deferred edit isn't recorded, so it saves once its predecessor lands.
+  await repo.mergeChoices(owner, { choices: [{ ...row, value: 120, baseRevision: 1, operationId: 'never-recorded' }], overwrite: true })
+  const later = await repo.mergeChoices(owner, { choices: [orphan], overwrite: true })
+  assert.equal(later.acknowledgements[0].deferred, undefined)
+  assert.deepEqual(result.choices.map(c => [c.key, c.value]), [['Dana', 100], ['Noa', 50]])
+  // The original operation keeps its recorded outcome.
+  assert.equal((await repo.mergeChoices(owner, { choices: [first], overwrite: true })).acknowledgements[0].saved, true)
+})
+
+test('a save can add price review entries only for prices it rounds, and never clears or revives one', async t => {
+  const { repo } = await setup(t)
+  const imported = await repo.importLocal(owner, { settings: { ...doc, default_prices: { regular: { 60: 100.666, 45: 95, 30: 80 }, non_regular: { 60: 120, 45: 100, 30: 90 } } } })
+  const first = imported.settings
+  assert.equal(first.doc.price_review.changes.length, 1)
+  // A browser copy that rounds another price merges into the stored review.
+  const rounded = { ...first.doc, default_prices: { regular: { 60: 100.67, 45: 95.01, 30: 80 }, non_regular: { 60: 120, 45: 100, 30: 90 } },
+    price_review: { original: { default_prices: { regular: { 45: 95.005 } } }, changes: [{ path: ['default_prices', 'regular', '45'], from: 95.005, to: 95.01 }], reviewed: false } }
+  const merged = await repo.saveSettings(owner, { doc: rounded, baseVersion: first.version })
+  assert.deepEqual(merged.doc.price_review.changes.map(change => change.to), [100.67, 95.01])
+  assert.deepEqual(merged.doc.price_review.changes.map(change => change.from), [100.666, 95.005])
+  const acknowledged = await repo.acknowledgePriceReview(owner, { review: merged.doc.price_review })
+  assert.equal(acknowledged.doc.price_review, null)
+  // Replaying the earlier copy, review included, doesn't bring it back.
+  const replay = await repo.saveSettings(owner, { doc: rounded, baseVersion: acknowledged.version })
+  assert.equal(replay.doc.price_review, null)
+})
+
+test('a matching edit with no known revision still lets the next queued edit save', async t => {
+  const { repo } = await setup(t)
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  await repo.setChoice(owner, operation({ ...row, value: 100 }))
+  const same = { ...row, value: 100, operationId: crypto.randomUUID(), baseRevision: null }
+  const next = { ...row, value: 150, operationId: crypto.randomUUID(), baseRevision: null, previousOperationId: same.operationId }
+  const result = await repo.mergeChoices(owner, { choices: [same, next], overwrite: true })
+  assert.deepEqual(result.acknowledgements.map(a => [a.saved, !!a.stale]), [[true, false], [true, false]])
+  assert.equal(result.choices[0].value, 150)
+  assert.deepEqual(result.conflicts, [])
+})
+
+test('a matching no-op from a stale chain does not authorize the next queued edit', async t => {
+  const { repo } = await setup(t)
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  await repo.setChoice(owner, operation({ ...row, value: 100 }))
+  const edit = operation({ ...row, value: 200 }, 1)
+  const clear = operation({ ...row, value: null, previousOperationId: edit.operationId }, 1)
+  const later = operation({ ...row, value: 250, previousOperationId: clear.operationId }, 1)
+  const before = (await repo.getAll(owner)).conflictStamp
+  await repo.setChoice(owner, operation({ ...row, value: null }, 1))
+  const result = await repo.mergeChoices(owner, { choices: [edit, clear, later], overwrite: true })
+  assert.deepEqual(result.acknowledgements.map(a => [a.saved, !!a.stale]), [[false, false], [true, true], [false, false]])
+  assert.equal(result.choices[0].value, null)
+  assert.equal(result.choices[0].revision, 2)
+  assert.deepEqual(result.conflicts.map(c => c.value), [200, 250])
+  assert.ok(result.conflictStamp > before)
+})
+
 test('legacy sub-agora prices import alongside intact contacts and intentional empty keyword lists', async t => {
   const { repo } = await setup(t)
   const legacy = { ...doc, lesson_keywords: [], cancelled_keywords: null, default_prices: {
@@ -195,4 +282,5 @@ test('legacy sub-agora prices import alongside intact contacts and intentional e
   assert.deepEqual(saved.settings.doc.lesson_keywords, [])
   assert.equal(saved.settings.doc.cancelled_keywords, null)
   assert.deepEqual(saved.priceChanges.map(change => change.from), [100.666, 100.125])
+  assert.equal(saved.settings.doc.price_review.reviewed, false)
 })

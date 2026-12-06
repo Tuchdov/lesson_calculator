@@ -25,6 +25,8 @@ import {
   saveReviewResolution,
   saveExcludedStudent,
   loadExcludedStudents,
+  loadLegacyPaymentLinks,
+  removeUnimportableLinks,
 } from '../src/lib/payments.js'
 import { sha256Hex } from '../src/lib/userSettings.js'
 
@@ -560,4 +562,15 @@ Deno.test('saveChoice returns a committed server choice when the cache is full o
       err => assertEquals(err.message, blocked ? 'blocked' : 'quota'),
     )
   }
+})
+
+Deno.test('removeUnimportableLinks: removes corrupt entries by value and keeps changed ones', async () => {
+  const stub = makeStub()
+  const corrupt = { link: ['not', 'a', 'url'], amount: {} }
+  await savePaymentLink('user@example.com', '2099-08', 'Alice', 'https://pay.grow.link/a', 300, undefined, stub)
+  const key = 'vocalCalc:paymentLinks:' + await sha256Hex('user@example.com')
+  const all = JSON.parse(stub.getItem(key))
+  stub.setItem(key, JSON.stringify({ ...all, '2099-07:Bob': corrupt, '2099-06:Bob': { link: 'http://old', amount: 1 } }))
+  await removeUnimportableLinks('user@example.com', { '2099-07:Bob': JSON.parse(JSON.stringify(corrupt)), '2099-06:Bob': { link: 'http://old', amount: 2 } }, stub)
+  assertEquals(Object.keys(await loadLegacyPaymentLinks('user@example.com', stub)).sort(), ['2099-06:Bob', '2099-08:Alice'])
 })

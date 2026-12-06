@@ -1,11 +1,11 @@
 import { useState, useEffect, useCallback, useRef, useLayoutEffect } from 'react'
 import { loadUserSettings, saveUserSettings, DEFAULT_SETTINGS, SETTINGS_KEY_PREFIX, sha256Hex } from '../lib/userSettings.js'
 import { datedStudentMerges, currentMonthKey } from '../lib/calendarPayments.js'
-import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice, settingsDoc } from '../lib/settingsClient.js'
+import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice, settingsDoc, acknowledgeRemotePriceReview } from '../lib/settingsClient.js'
 import { loadLocalChoices, mapsToChoices, loadPending, clearPending, queuePendingSettings, rememberSettingsVersion, pendingChoiceKey, queuePendingChoice, loadSettingsBase, rememberChoiceRevisions, cacheChoices, choicesToMaps } from '../lib/payments.js'
 
 import { chooseSettingsValue, equalSettingsValue, rebaseSettings } from '../lib/settingsEdits.js'
-import { normalizeLegacyPrices } from '../lib/invoicePrices.js'
+import { normalizeLegacyPrices, reviewLegacyPrices } from '../lib/invoicePrices.js'
 
 const BACKUP_BASE_PREFIX = 'vocalCalc:settingsBackupBase:'
 const PRICE_BACKUP_PREFIX = 'vocalCalc:legacyPrices:'
@@ -129,7 +129,7 @@ export function useUserSettings(userEmail, getAccessToken) {
   }
 
   useLayoutEffect(() => {
-    const active = { owner: userEmail, choices: new Map(), pending: new Map(), queues: new Map(), revisions: {}, ready: false, mutations: 0 }
+    const active = { owner: userEmail, choices: new Map(), pending: new Map(), queues: new Map(), revisions: {}, ready: false, conflictStamp: -1 }
     session.current = active
     snapshots.current = null
     knownBase.current = null
@@ -139,7 +139,9 @@ export function useUserSettings(userEmail, getAccessToken) {
     return () => { session.current = null }
   }, [userEmail, remote])
 
-  const publishChoices = useCallback((active, rows, conflicts) => {
+  // `stamp` is the server's order for its conflict list (settingsRepository
+  // read), so an older snapshot arriving late can't replace a newer one.
+  const publishChoices = useCallback((active, rows, conflicts, stamp) => {
     if (session.current !== active) return
     if (Array.isArray(rows)) {
       for (const row of rows) {
@@ -150,16 +152,17 @@ export function useUserSettings(userEmail, getAccessToken) {
       active.ready = true
       rememberChoiceRevisions(active.owner, rows).catch(() => {})
     }
-    if (conflicts !== undefined) setChoiceConflicts(conflicts)
-    if (!active.ready) return
-    const visible = new Map(active.choices)
-    for (const choice of active.pending.values()) {
-      const key = pendingChoiceKey(choice)
-      visible.set(key, choice)
+    if (conflicts !== undefined && !(stamp < active.conflictStamp)) {
+      if (Number.isSafeInteger(stamp)) active.conflictStamp = stamp
+      setChoiceConflicts(conflicts)
     }
+    // Offline, this browser's cached choices stand in for the saved ones.
+    if (!active.ready && !active.offline) return
+    const visible = new Map(active.ready ? active.choices : active.offline)
+    for (const choice of active.pending.values()) visible.set(pendingChoiceKey(choice), choice)
     const values = [...visible.values()]
     setChoices(values)
-    cacheChoices(active.owner, choicesToMaps(values)).catch(() => {})
+    if (active.ready) cacheChoices(active.owner, choicesToMaps(values)).catch(() => {})
   }, [])
 
   /**
@@ -188,7 +191,7 @@ export function useUserSettings(userEmail, getAccessToken) {
     version.current = saved.version
     show(next)
     saveUserSettings(email, next).catch(() => {})
-    rememberSettingsVersion(email, saved.version, settingsDoc(next)).catch(() => {})
+    rememberSettingsVersion(email, saved.version, undefined, settingsDoc(next)).catch(() => {})
     return next
   }, [show])
 
@@ -204,7 +207,6 @@ export function useUserSettings(userEmail, getAccessToken) {
   const sync = useCallback(async (email, cached, isCurrent, signal) => {
     const token = tokenRef.current
     const active = session.current
-    const mutations = active.mutations
     const hash = await sha256Hex(email)
     const remembered = local(PRICE_BACKUP_PREFIX + hash)
     if (remembered && isCurrent()) {
@@ -295,6 +297,8 @@ export function useUserSettings(userEmail, getAccessToken) {
     }
     if (!isCurrent()) return
     const acknowledged = []
+    const refused = []
+    let deferred = 0
     for (let offset = 0; offset < pending.choices.length; offset += 40) {
       const batch = pending.choices.slice(offset, offset + 40)
       const operations = await Promise.all(batch.map(async row => row.operationId ? row : {
@@ -308,7 +312,10 @@ export function useUserSettings(userEmail, getAccessToken) {
         throw new Error('Queued monthly choices could not be verified. Retry sync.')
       }
       data = { ...data, ...merged }
-      acknowledged.push(...batch)
+      // A deferred edit waits for its earlier edit and stays queued.
+      acknowledged.push(...batch.filter((_, index) => !merged.acknowledgements[index].deferred))
+      deferred += merged.acknowledgements.filter(ack => ack.deferred).length
+      refused.push(...merged.acknowledgements.filter(ack => ack.refused).map(ack => ack.refused))
     }
     if (!isCurrent()) return
     if (conflict && data.settings && !sameSettings(conflict, data.settings.doc)) {
@@ -327,7 +334,11 @@ export function useUserSettings(userEmail, getAccessToken) {
     for (const row of acknowledged) active.pending.delete(row.operationId ?? pendingChoiceKey(row))
     if (!isCurrent()) return
     setLocalCopy(conflict ? { ...DEFAULT_SETTINGS, ...conflict } : null)
-    setSyncNotice(skipped ? `${skipped} old ${skipped === 1 ? 'entry' : 'entries'} from this browser couldn't be saved to your account and ${skipped === 1 ? 'was' : 'were'} left out.` : null)
+    setSyncNotice([
+      skipped ? `${skipped} old ${skipped === 1 ? 'entry' : 'entries'} from this browser couldn't be saved to your account and ${skipped === 1 ? 'was' : 'were'} left out.` : null,
+      deferred ? `${deferred} monthly ${deferred === 1 ? 'choice is' : 'choices are'} waiting for an earlier edit to sync.` : null,
+      refused.length ? `${refused.length} monthly ${refused.length === 1 ? 'choice' : 'choices'} saved offline ${refused.length === 1 ? 'was' : 'were'} refused and not saved: ${[...new Set(refused)].join(' ')} Check the calculator and enter ${refused.length === 1 ? 'it' : 'them'} again.` : null,
+    ].filter(Boolean).join(' ') || null)
     if (data.settings) {
       const shown = adopt(email, data.settings)
       // Merges saved before they had months are dated once, on the saved copy.
@@ -345,7 +356,7 @@ export function useUserSettings(userEmail, getAccessToken) {
       version.current = 0
       await rememberSettingsVersion(email, 0).catch(() => {})
     }
-    if (isCurrent()) publishChoices(active, data.choices ?? [], mutations === active.mutations ? data.conflicts ?? [] : undefined)
+    if (isCurrent()) publishChoices(active, data.choices ?? [], data.conflicts ?? [], data.conflictStamp)
   }, [adopt, publishChoices])
 
   useEffect(() => {
@@ -389,6 +400,14 @@ export function useUserSettings(userEmail, getAccessToken) {
             setSyncNotice(cacheError ? 'Account settings and browser storage are unavailable. Defaults are shown.'
               : isRefusal(err) ? `Settings aren't syncing to your account: ${err.message} Changes are kept in this browser.`
                 : `Settings sync is unavailable. ${err.message} Changes can be kept in this browser.`)
+            // Offline, the cached choices show; queued edits must show over them.
+            if (!active.ready && active.pending.size) {
+              const maps = await loadLocalChoices(userEmail).catch(() => ({}))
+              if (session.current === active && generationRef.current === generation && !active.ready) {
+                active.offline = new Map(mapsToChoices(maps).map(row => [pendingChoiceKey(row), row]))
+                publishChoices(active)
+              }
+            }
           }
         } finally {
           clearTimeout(timer)
@@ -403,7 +422,7 @@ export function useUserSettings(userEmail, getAccessToken) {
       generationRef.current++
       controller.abort()
     }
-  }, [userEmail, remote, sync, show, retry])
+  }, [userEmail, remote, sync, show, retry, publishChoices])
 
   useEffect(() => {
     if (!userEmail || !remote) return
@@ -505,8 +524,7 @@ export function useUserSettings(userEmail, getAccessToken) {
           const data = await setRemoteChoice(tokenRef.current, userEmail, choice)
           if (data.operationId !== choice.operationId || typeof data.saved !== 'boolean' || !Array.isArray(data.choices)) throw new Error('The choice response could not be verified.')
           if (session.current !== active) return choice
-          active.mutations++
-          publishChoices(active, data.choices, data.conflicts)
+          publishChoices(active, data.choices, data.conflicts, data.conflictStamp)
           if (data.settings && data.settings.version > (snapshots.current?.version ?? 0)) {
             if (version.current !== null) adopt(userEmail, data.settings)
             else retrySync()
@@ -559,22 +577,51 @@ export function useUserSettings(userEmail, getAccessToken) {
     if (session.current !== active) return
     let base
     try { base = JSON.parse(local(BACKUP_BASE_PREFIX + hash)) } catch { /* old backup */ }
-    const saved = await saveSettings(localCopy, base ? { base, choose: chooseSettingsValue } : undefined)
+    // A legacy copy may hold sub-agora prices: round them as an import does,
+    // with the account-level review that blocks invoices until acknowledged.
+    // Otherwise the account's review stands: a browser copy can't clear it.
+    const accountReview = latest.current.price_review ?? null
+    const { doc: copy, changes } = reviewLegacyPrices(localCopy)
+    if (!changes.length) copy.price_review = accountReview
+    if (base) base = { ...normalizeLegacyPrices(base).doc, price_review: accountReview }
+    const saved = await saveSettings(copy, base ? { base, choose: chooseSettingsValue } : undefined)
     if (session.current !== active) return
     if (saved?.queued) throw new Error('This copy is queued. Keep the backup until the account confirms the save.')
     await keepSavedCopy()
   }, [localCopy, saveSettings, keepSavedCopy, userEmail])
 
+  // The account's review (set when an import rounded prices) applies in every
+  // browser; this browser's own record covers a copy it rounded itself.
+  const accountReview = settings.price_review
+  const shownPriceReview = accountReview && !accountReview.reviewed ? accountReview : priceReview
+
   const acknowledgePrices = useCallback(async () => {
     const active = session.current
-    if (!priceReview || active?.owner !== userEmail) return
+    if (!shownPriceReview || active?.owner !== userEmail) return
+    if (accountReview) {
+      // Only this action clears the review; ordinary saves can't. It bumps
+      // the version, so it waits its turn with this browser's saves.
+      const run = saveQueue.current.then(async () => {
+        try {
+          const saved = await acknowledgeRemotePriceReview(tokenRef.current, userEmail, accountReview)
+          if (session.current === active) adopt(userEmail, saved)
+        } catch (err) {
+          if (session.current === active && err.status === 409 && err.body?.current) adopt(userEmail, err.body.current)
+          throw err
+        }
+      })
+      saveQueue.current = run.catch(() => {})
+      await run
+      if (session.current !== active) return
+    }
+    if (!priceReview || priceReview.reviewed) return
     const hash = await sha256Hex(userEmail)
     if (session.current !== active) return
     const reviewed = { ...priceReview, reviewed: true }
     if (!local(PRICE_BACKUP_PREFIX + hash, JSON.stringify(reviewed))) throw new Error('The price review could not be saved on this browser.')
     setPriceReview(reviewed)
-  }, [userEmail, priceReview])
+  }, [userEmail, priceReview, shownPriceReview, accountReview, adopt])
 
   return { settings, saveSettings, isReady, choices, saveInvoiceChoice, choiceConflicts, resolveChoice,
-    localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice, retrySync, priceReview, acknowledgePrices }
+    localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice, retrySync, priceReview: shownPriceReview, acknowledgePrices }
 }

@@ -312,15 +312,42 @@ export async function loadPaymentLinks(email, storage = globalThis.localStorage)
 }
 
 export async function pruneImportedPaymentLinks(email, imported, storage = globalThis.localStorage) {
+  const now = new Date()
+  const cutoff = now.getFullYear() * 12 + now.getMonth() - 5
+  return removeStoredLinks(email, imported, storage, (invoice, stored, record) => {
+    const [year, month] = invoice.slice(0, 7).split('-').map(Number)
+    return year * 12 + month - 1 < cutoff && stored?.link === record.link && stored?.amount === record.amount
+  })
+}
+
+/**
+ * Deletes the given stored links that `matches` accepts.
+ * @param {string} email The signed-in user's email, hashed into the storage key.
+ * @param {object} links Links keyed by `{month}:{student}`.
+ * @param {Storage} storage The store.
+ * @param {Function} matches (invoice, stored, given) => whether to delete.
+ * @returns {Promise<object>} All links after the change.
+ */
+async function removeStoredLinks(email, links, storage, matches) {
   const key = LINKS_KEY_PREFIX + await sha256Hex(email)
   return withRecord(key, storage, all => {
-    const now = new Date()
-    const cutoff = now.getFullYear() * 12 + now.getMonth() - 5
-    for (const [invoice, record] of Object.entries(imported)) {
-      const [year, month] = invoice.slice(0, 7).split('-').map(Number)
-      if (year * 12 + month - 1 < cutoff && all[invoice]?.link === record.link && all[invoice]?.amount === record.amount) delete all[invoice]
+    for (const [invoice, record] of Object.entries(links)) {
+      if (Object.hasOwn(all, invoice) && matches(invoice, all[invoice], record)) delete all[invoice]
     }
   })
+}
+
+/**
+ * Removes stored links the billing server can never import, once the teacher
+ * dismissed the warning about them.
+ * @param {string} email The signed-in user's email, hashed into the storage key.
+ * @param {object} links The links to remove, keyed by `{month}:{student}`.
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<object>} All links after the change.
+ */
+export async function removeUnimportableLinks(email, links, storage = globalThis.localStorage) {
+  // Skipped entries may be corrupt objects, so compare their JSON.
+  return removeStoredLinks(email, links, storage, (_invoice, stored, record) => JSON.stringify(stored) === JSON.stringify(record))
 }
 
 export function usableBillingLink(request, inputs) {
