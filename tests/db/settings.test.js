@@ -237,6 +237,11 @@ test('a save can add price review entries only for prices it rounds, and never c
   assert.deepEqual(merged.doc.price_review.changes.map(change => change.from), [100.666, 95.005])
   const acknowledged = await repo.acknowledgePriceReview(owner, { review: merged.doc.price_review })
   assert.equal(acknowledged.doc.price_review, null)
+  assert.equal(acknowledged.cleared, true)
+  assert.equal(acknowledged.version, merged.version + 1)
+  // Already cleared: the current copy, unchanged and not marked cleared.
+  const again = await repo.acknowledgePriceReview(owner, { review: merged.doc.price_review })
+  assert.deepEqual(again, { doc: acknowledged.doc, version: acknowledged.version })
   // Replaying the earlier copy, review included, doesn't bring it back.
   const replay = await repo.saveSettings(owner, { doc: rounded, baseVersion: acknowledged.version })
   assert.equal(replay.doc.price_review, null)
@@ -309,8 +314,36 @@ test('a refused reused ID cannot authorize its batch successor', async t => {
   assert.equal(result.acknowledgements[1].saved, false)
   assert.equal(result.choices[0].value, 100)
   assert.equal(result.conflicts[0].value, 150)
-  const validSuccessor = operation({ ...row, value: 175, previousOperationId: first.operationId }, 1)
-  const replay = await repo.mergeChoices(owner, { overwrite: true, choices: [first, validSuccessor] })
-  assert.equal(replay.acknowledgements[1].saved, true)
-  assert.equal(replay.choices[0].value, 175)
+  // Once an ID was reused, no successor can show which edit it follows.
+  const ambiguous = operation({ ...row, value: 175, previousOperationId: first.operationId }, 1)
+  const replay = await repo.mergeChoices(owner, { overwrite: true, choices: [first, ambiguous] })
+  assert.equal(replay.acknowledgements[0].saved, true)
+  assert.equal(replay.acknowledgements[1].saved, false)
+  assert.equal(replay.choices[0].value, 100)
+})
+
+test('a refused reused ID cannot authorize a successor in a later batch', async t => {
+  const { repo } = await setup(t)
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  const first = operation({ ...row, value: 100 })
+  await repo.setChoice(owner, first)
+  const refused = await repo.mergeChoices(owner, { overwrite: true, choices: [{ ...first, value: 120 }] })
+  assert.ok(refused.acknowledgements[0].refused)
+  const successor = operation({ ...row, value: 150, previousOperationId: first.operationId }, 1)
+  const result = await repo.mergeChoices(owner, { overwrite: true, choices: [successor] })
+  assert.equal(result.acknowledgements[0].saved, false)
+  assert.equal(result.choices[0].value, 100)
+  assert.deepEqual(result.conflicts.map(c => c.value), [150])
+})
+
+test('a reused ID refused by a direct save still makes its successor reviewed', async t => {
+  const { repo } = await setup(t)
+  const row = { month: '2026-11', kind: 'amount', key: 'Dana' }
+  const first = operation({ ...row, value: 100 })
+  await repo.setChoice(owner, first)
+  await assert.rejects(repo.setChoice(owner, { ...first, value: 120 }), /different details/)
+  const successor = operation({ ...row, value: 150, previousOperationId: first.operationId }, 1)
+  const result = await repo.mergeChoices(owner, { overwrite: true, choices: [successor] })
+  assert.equal(result.acknowledgements[0].saved, false)
+  assert.equal(result.choices[0].value, 100)
 })

@@ -264,3 +264,17 @@ Deno.test('pricesBeforeReview: restores each rounded price to its earlier value'
     custom_prices: { Dana: { 60: 200, 45: 95.005, 30: 100 }, Noa: { 60: 150, 45: 120, 30: 90 } },
   })
 })
+
+Deno.test('addedPriceChanges: counts numeric-string prices but not cleared ones', async () => {
+  const { addedPriceChanges } = await import('../src/lib/invoicePrices.js')
+  const path = ['custom_prices', 'Dana', '60']
+  const review = { changes: [{ path, from: 100.666, to: 100.67 }], reviewed: false }
+  const zero = { changes: [{ path, from: 0.004, to: 0 }], reviewed: false }
+  const withPrice = (price, price_review) => ({ custom_prices: { Dana: { 60: price } }, price_review })
+  assertEquals(addedPriceChanges(withPrice(100.67, review), withPrice('100.67')).length, 0)
+  assertEquals(addedPriceChanges(withPrice('100.67', review), withPrice(100.666)).length, 1)
+  assertEquals(addedPriceChanges(withPrice('', zero), withPrice(0.004)).length, 0)
+  assertEquals(addedPriceChanges(withPrice(null, zero), withPrice(0.004)).length, 0)
+  assertEquals(addedPriceChanges(withPrice(0, zero), withPrice(0.004)).length, 1)
+  assertEquals(addedPriceChanges(withPrice(100.67, { ...review, reviewed: true }), null).length, 0)
+})

@@ -1,4 +1,4 @@
-import { DURATIONS, PRICE_TIERS, reviewLegacyPrices, unitAgorot } from '../lib/invoicePrices.js'
+import { DURATIONS, PRICE_TIERS, reviewLegacyPrices, unitAgorot, addedPriceChanges } from '../lib/invoicePrices.js'
 import { transaction, query, one } from './db.js'
 import { ServiceError } from './serviceError.js'
 import { validateMonth } from '../lib/billing.js'
@@ -140,11 +140,7 @@ function cleanSettings(doc) {
  */
 function nextPriceReview(storedDoc, doc) {
   const stored = storedDoc?.price_review ?? null
-  const review = doc.price_review
-  const at = (node, path) => path.reduce((value, key) => value?.[key], node)
-  const added = record(review) && !review.reviewed
-    ? review.changes.filter(change => Number(at(doc, change.path)) === change.to && Number(at(storedDoc, change.path)) !== change.to)
-    : []
+  const added = addedPriceChanges(doc, storedDoc)
   if (!added.length) return stored
   const paths = new Set(added.map(change => JSON.stringify(change.path)))
   // Each change keeps its pre-rounding price (`from`), so no copy of the
@@ -184,6 +180,9 @@ function requireChoiceKey({ month, kind, key }) {
   if (!KINDS.includes(kind)) fail('Invalid invoice choice.')
   if (typeof key !== 'string' || !key.trim() || key.length > MAX_NAME * 2) fail('Invalid student name.')
 }
+
+// Marks a refused reuse of an operation ID. ':' never occurs in real IDs.
+const REUSED_PREFIX = 'reused:'
 
 function isOperationId(value) {
   return typeof value === 'string' && /^[\w-]{1,100}$/.test(value)
@@ -333,14 +332,14 @@ export function createSettingsRepository(db) {
    *   value that already matched but was not based on the saved revision, so
    *   a queued successor cannot use that revision.
    */
-  async function writeChoice(tx, owner, operation, rejected = new Set()) {
+  async function writeChoice(tx, owner, operation) {
     // Every refusal below is thrown before the first write, so a caller may
     // record it with refuseChoice() and continue the transaction.
     const { month, kind, key, value, baseRevision, operationId, conflictId, keepSaved, previousOperationId } = operation
     const input = operationInput(operation)
     const prior = await priorOperation(tx, owner, operationId)
     if (prior) {
-      if (prior.input !== input) fail('This choice operation ID belongs to different details.', 409)
+      if (prior.input !== input) fail('This choice operation ID belongs to different details.', 409, { reused: true })
       return JSON.parse(prior.outcome)
     }
     const address = choiceAddress(owner, { month, kind, key })
@@ -352,7 +351,10 @@ export function createSettingsRepository(db) {
       const predecessor = await priorOperation(tx, owner, previousOperationId)
       if (!predecessor || JSON.stringify(JSON.parse(predecessor.input).slice(0, 3)) !== JSON.stringify([month, kind, key])) fail('Earlier choice edit is still pending.', 409, { deferred: true })
       const outcome = JSON.parse(predecessor.outcome)
-      expected = outcome.saved && !outcome.stale && !rejected.has(previousOperationId) ? outcome.choice.revision : -1
+      // A refused reuse of the predecessor's ID makes it ambiguous which edit
+      // the successor follows, so it is reviewed instead of trusted.
+      const trusted = outcome.saved && !outcome.stale && !await priorOperation(tx, owner, REUSED_PREFIX + previousOperationId)
+      expected = trusted ? outcome.choice.revision : -1
     }
     if (conflictId !== undefined) {
       const conflict = await one(tx, 'SELECT proposed_value FROM invoice_choice_conflicts WHERE owner_id=? AND month=? AND kind=? AND choice_key=? AND id=? AND resolved_at IS NULL', [...address, conflictId])
@@ -403,8 +405,26 @@ export function createSettingsRepository(db) {
     if (!isOperationId(operationId)) return outcome
     const input = operationInput(choice)
     const prior = await priorOperation(tx, owner, operationId)
-    if (prior) return prior.input === input ? JSON.parse(prior.outcome) : outcome
+    if (prior) {
+      if (prior.input === input) return JSON.parse(prior.outcome)
+      await markReused(tx, owner, operationId, input, outcome)
+      return outcome
+    }
     return recordOutcome(tx, owner, operationId, input, outcome)
+  }
+
+  /**
+   * Records that an operation ID was reused for different details. Kept
+   * across requests: a successor may arrive in a later batch.
+   * @param {object} tx The transaction.
+   * @param {string} owner The teacher.
+   * @param {string} operationId The reused ID.
+   * @param {string} input The refused operation's details.
+   * @param {object} outcome Its refusal.
+   * @returns {Promise<void>}
+   */
+  async function markReused(tx, owner, operationId, input, outcome) {
+    await tx.execute({ sql: 'INSERT OR IGNORE INTO invoice_choice_operations(owner_id,operation_id,input,outcome) VALUES(?,?,?,?)', args: [owner, REUSED_PREFIX + operationId, input, JSON.stringify(outcome)] })
   }
 
   async function priorOperation(tx, owner, operationId) {
@@ -418,10 +438,19 @@ export function createSettingsRepository(db) {
 
   async function setChoice(owner, choice) {
     requireOperation(choice)
-    return transaction(db, async tx => ({
-      ...await writeChoice(tx, owner, choice),
-      ...await read(tx, owner),
-    }))
+    let refusal
+    const result = await transaction(db, async tx => {
+      try {
+        return { ...await writeChoice(tx, owner, choice), ...await read(tx, owner) }
+      } catch (err) {
+        if (!err.reused) throw err
+        // Refused before any write: commit the reuse marker, then refuse.
+        refusal = err
+        await refuseChoice(tx, owner, choice, err.message)
+      }
+    })
+    if (refusal) throw refusal
+    return result
   }
 
   /**
@@ -462,11 +491,10 @@ export function createSettingsRepository(db) {
       if (!Array.isArray(choices) || choices.length > 40) fail('Provide at most 40 queued choice operations.')
       return transaction(db, async tx => {
         const acknowledgements = []
-        const rejected = new Set()
         for (const choice of choices) {
           try {
             requireOperation(choice ?? {})
-            acknowledgements.push(await writeChoice(tx, owner, choice, rejected))
+            acknowledgements.push(await writeChoice(tx, owner, choice))
           } catch (err) {
             // A refused row would otherwise roll back and block every later
             // sync. Invalid rows (400) and definite refusals (409: a reused
@@ -474,7 +502,6 @@ export function createSettingsRepository(db) {
             // whose earlier edit hasn't arrived yet is left unrecorded, so the
             // browser sends it again after that edit.
             if (!(err instanceof ServiceError) || ![400, 409].includes(err.status)) throw err
-            if (choice?.operationId && !err.deferred) rejected.add(choice.operationId)
             if (err.deferred) acknowledgements.push({ operationId: choice.operationId, saved: false, deferred: true, choice: null })
             else acknowledgements.push(await refuseChoice(tx, owner, choice ?? {}, err.message))
           }
@@ -494,8 +521,10 @@ export function createSettingsRepository(db) {
    * reviewed exactly the changes stored.
    * @param {string} owner The teacher.
    * @param {object} input review (the price_review the teacher saw).
-   * @returns {Promise<{doc: object, version: number}>} The saved copy; a
-   *   changed review throws 409 with the current copy.
+   * @returns {Promise<{doc: object, version: number, cleared?: boolean}>} The
+   *   saved copy, with `cleared` when this call cleared the review (its only
+   *   change from the previous version); a changed review throws 409 with
+   *   the current copy.
    */
   async function acknowledgePriceReview(owner, { review }) {
     return transaction(db, async tx => {
@@ -508,7 +537,7 @@ export function createSettingsRepository(db) {
       }
       const next = { doc: { ...doc, price_review: null }, version: row.version + 1 }
       await tx.execute({ sql: 'UPDATE user_settings SET doc=?,version=?,updated_at=CURRENT_TIMESTAMP WHERE owner_id=?', args: [JSON.stringify(next.doc), next.version, owner] })
-      return next
+      return { ...next, cleared: true }
     })
   }
 

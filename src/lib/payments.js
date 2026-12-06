@@ -265,6 +265,16 @@ function readRecord(key, storage) {
 }
 
 /**
+ * Whether two stored entries are the same (as read back from storage).
+ * @param {*} a One entry.
+ * @param {*} b The other.
+ * @returns {boolean} Whether they match.
+ */
+function sameRecord(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+/**
  * Queues a read-modify-write of one stored record (see the section comment
  * above).
  * @param {string} key Storage key.
@@ -771,11 +781,20 @@ export function pendingChoiceKey({ kind, month, key }) {
  * @returns {Promise<void>}
  */
 export async function rememberSettingsVersion(email, version, storage = globalThis.localStorage, doc) {
-  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
-    if ((all.version ?? -1) > version) return
-    all.version = version
-    if (doc !== undefined) all.baseDoc = doc
-  })
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => advanceBase(all, version, doc))
+}
+
+/**
+ * Moves the record's remembered server copy forward, never back.
+ * @param {object} all The pending record.
+ * @param {number} version The server version.
+ * @param {object} [doc] Its settings document.
+ * @returns {void}
+ */
+function advanceBase(all, version, doc) {
+  if ((all.version ?? -1) > version) return
+  all.version = version
+  if (doc !== undefined) all.baseDoc = doc
 }
 
 /**
@@ -792,6 +811,27 @@ export async function queuePendingSettings(email, doc, storage = globalThis.loca
     const baseDoc = base?.doc ?? all.baseDoc
     if (baseDoc !== undefined) all.settings.baseDoc = baseDoc
   })
+}
+
+/**
+ * Replaces the queued settings only if they are still `expected`, so a newer
+ * copy queued by another tab is never overwritten.
+ * @param {string} email The signed-in user's email, hashed into the key.
+ * @param {object} expected loadPending().settings as read.
+ * @param {object} next {doc, baseVersion, baseDoc} to queue instead; its base
+ *   is also remembered as the latest server copy (rememberSettingsVersion).
+ * @param {Storage} [storage] Defaults to localStorage.
+ * @returns {Promise<boolean>} Whether it was replaced.
+ */
+export async function replacePendingSettings(email, expected, next, storage = globalThis.localStorage) {
+  let replaced = false
+  await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
+    if (!sameRecord(all.settings, expected)) return
+    all.settings = next
+    advanceBase(all, next.baseVersion, next.baseDoc)
+    replaced = true
+  })
+  return replaced
 }
 
 /**
@@ -844,12 +884,11 @@ export async function rememberChoiceRevisions(email, choices, storage = globalTh
  * @returns {Promise<void>}
  */
 export async function clearPending(email, sent, storage = globalThis.localStorage) {
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
   await withRecord(PENDING_KEY_PREFIX + await sha256Hex(email), storage, all => {
-    if (sent.settings && same(all.settings, sent.settings)) delete all.settings
+    if (sent.settings && sameRecord(all.settings, sent.settings)) delete all.settings
     for (const row of sent.choices) {
       const k = row.operationId ?? pendingChoiceKey(row)
-      if (all.choices && same(all.choices[k], row)) delete all.choices[k]
+      if (all.choices && sameRecord(all.choices[k], row)) delete all.choices[k]
     }
   })
 }

@@ -2,10 +2,10 @@ import { useState, useEffect, useCallback, useRef, useLayoutEffect, useMemo } fr
 import { loadUserSettings, saveUserSettings, DEFAULT_SETTINGS, SETTINGS_KEY_PREFIX, sha256Hex } from '../lib/userSettings.js'
 import { datedStudentMerges, currentMonthKey } from '../lib/calendarPayments.js'
 import { loadRemote, saveRemoteSettings, importLocal, mergeRemoteChoices, setRemoteChoice, settingsDoc, acknowledgeRemotePriceReview } from '../lib/settingsClient.js'
-import { loadLocalChoices, mapsToChoices, loadPending, clearPending, queuePendingSettings, rememberSettingsVersion, pendingChoiceKey, queuePendingChoice, loadSettingsBase, rememberChoiceRevisions, cacheChoices, choicesToMaps } from '../lib/payments.js'
+import { loadLocalChoices, mapsToChoices, loadPending, clearPending, queuePendingSettings, rememberSettingsVersion, pendingChoiceKey, queuePendingChoice, loadSettingsBase, rememberChoiceRevisions, cacheChoices, choicesToMaps, replacePendingSettings } from '../lib/payments.js'
 
 import { chooseSettingsValue, equalSettingsValue, rebaseSettings } from '../lib/settingsEdits.js'
-import { normalizeLegacyPrices, reviewLegacyPrices } from '../lib/invoicePrices.js'
+import { normalizeLegacyPrices, reviewLegacyPrices, addedPriceChanges } from '../lib/invoicePrices.js'
 
 const BACKUP_BASE_PREFIX = 'vocalCalc:settingsBackupBase:'
 const PRICE_BACKUP_PREFIX = 'vocalCalc:legacyPrices:'
@@ -24,6 +24,16 @@ export const SYNC_TIMEOUT_MS = 10_000
  */
 function sameSettings(a, b) {
   return equalSettingsValue(settingsDoc(a), settingsDoc(b))
+}
+
+/**
+ * A server copy as the settings shown and queued against: every key, legacy
+ * prices normalized.
+ * @param {{doc: object}} saved The server copy.
+ * @returns {object} The settings.
+ */
+function savedSettings(saved) {
+  return { ...DEFAULT_SETTINGS, ...normalizeLegacyPrices(saved.doc).doc }
 }
 
 /**
@@ -187,8 +197,7 @@ export function useUserSettings(userEmail, getAccessToken) {
    */
   const adopt = useCallback((email, saved, cache = true) => {
     if (snapshots.current && saved.version < snapshots.current.version) return latest.current
-    const normalized = normalizeLegacyPrices(saved.doc)
-    const next = { ...DEFAULT_SETTINGS, ...normalized.doc }
+    const next = savedSettings(saved)
     snapshots.current = saved
     knownBase.current = { ...saved, doc: settingsDoc(next) }
     version.current = saved.version
@@ -597,21 +606,20 @@ export function useUserSettings(userEmail, getAccessToken) {
   // The account's review (set when an import rounded prices) applies in every
   // browser; this browser's own record covers a copy it rounded itself.
   const accountReview = acknowledgedSettings ? acknowledgedSettings.doc.price_review : settings.price_review
+  // Roundings in a queued copy that the acknowledged account copy lacks.
+  const queuedPriceChanges = useMemo(() => acknowledgedSettings ? addedPriceChanges(settings, acknowledgedSettings.doc) : [],
+    [settings, acknowledgedSettings])
   const shownPriceReview = useMemo(() => {
-    const at = (doc, path) => path.reduce((node, key) => node?.[key], doc)
-    const queuedChanges = acknowledgedSettings && settings.price_review && !settings.price_review.reviewed
-      ? settings.price_review.changes.filter(change => at(settings, change.path) === change.to
-        && at(acknowledgedSettings.doc, change.path) !== change.to) : []
-    const reviewChanges = new Map([...(accountReview?.reviewed ? [] : accountReview?.changes ?? []), ...queuedChanges]
+    if (!queuedPriceChanges.length) return accountReview && !accountReview.reviewed ? accountReview : priceReview
+    const reviewChanges = new Map([...(accountReview?.reviewed ? [] : accountReview?.changes ?? []), ...queuedPriceChanges]
       .map(change => [JSON.stringify(change.path), change]))
-    return queuedChanges.length ? { changes: [...reviewChanges.values()], reviewed: false }
-      : accountReview && !accountReview.reviewed ? accountReview : priceReview
-  }, [settings, acknowledgedSettings, accountReview, priceReview])
+    return { changes: [...reviewChanges.values()], reviewed: false }
+  }, [queuedPriceChanges, accountReview, priceReview])
 
   const acknowledgePrices = useCallback(async () => {
     const active = session.current
     if (!shownPriceReview || active?.owner !== userEmail) return
-    if (acknowledgedSettings && !accountReview && settings.price_review && !settings.price_review.reviewed) {
+    if (queuedPriceChanges.length && !accountReview) {
       throw new Error('Sync the queued price changes before acknowledging them.')
     }
     if (accountReview) {
@@ -620,14 +628,56 @@ export function useUserSettings(userEmail, getAccessToken) {
       const run = saveQueue.current.then(async () => {
         if (session.current !== active) return
         const reconcile = async saved => {
+          const adoptSaved = async () => {
+            const known = await loadSettingsBase(userEmail).catch(() => null)
+            if (session.current !== active) return
+            // Another tab may have cached a newer copy meanwhile: keep it.
+            adopt(userEmail, saved, (known?.version ?? 0) <= saved.version)
+          }
           const pending = await loadPending(userEmail)
           if (session.current !== active) return
-          // Acknowledgement never chooses between settings copies or rewrites
-          // the outbox/cache. Normal sync must compare the original base.
-          if (!pending.settings) return adopt(userEmail, saved, false)
+          if (!pending.settings) return adoptSaved()
+          let queued = pending.settings
+          // Acknowledgement never chooses between settings copies. When this
+          // call's clearing was the only change since the queued edit's base,
+          // the edit moves onto it unchanged (a legacy edit without a base copy
+          // too), minus the review it cleared. Otherwise normal sync compares
+          // the original base.
+          const baseDoc = settingsDoc(savedSettings(saved))
+          const unreviewed = doc => ({ ...doc, price_review: null })
+          if (saved.cleared === true && (queued.baseVersion ?? 0) + 1 === saved.version
+            && (!queued.baseDoc || equalSettingsValue(unreviewed(queued.baseDoc), unreviewed(baseDoc)))) {
+            const ownReview = !equalSettingsValue(queued.doc.price_review ?? null, accountReview)
+            const doc = ownReview ? queued.doc : { ...queued.doc, price_review: saved.doc.price_review ?? null }
+            const next = { doc, baseVersion: saved.version, baseDoc }
+            // The queued edit and the remembered base move in one write, so
+            // later offline saves and reloads queue against the new base too.
+            const replaced = await replacePendingSettings(userEmail, queued, next).catch(() => false)
+            if (session.current !== active) return
+            if (replaced) {
+              queued = next
+              // Offline saves queue against knownBase, so it must match the
+              // moved edit's base even if a newer copy was shown meanwhile.
+              knownBase.current = { ...saved, doc: baseDoc }
+              if (!snapshots.current || saved.version > snapshots.current.version) snapshots.current = saved
+              await saveUserSettings(userEmail, { ...DEFAULT_SETTINGS, ...doc }).catch(() => {})
+            } else {
+              // Another tab queued a newer copy (or sent it): show that one.
+              // Unreadable storage proves nothing, so keep showing this one.
+              queued = (await loadPending(userEmail).catch(() => ({ settings: queued }))).settings
+            }
+            if (session.current !== active) return
+            if (!queued) {
+              await adoptSaved()
+              retrySync()
+              return
+            }
+          }
           version.current = null
           setAcknowledgedSettings(saved)
-          show({ ...DEFAULT_SETTINGS, ...pending.settings.doc })
+          show({ ...DEFAULT_SETTINGS, ...queued.doc })
+          // Send the queued edit now rather than waiting to come back online.
+          retrySync()
         }
         try {
           const saved = await acknowledgeRemotePriceReview(tokenRef.current, userEmail, accountReview)
@@ -647,7 +697,7 @@ export function useUserSettings(userEmail, getAccessToken) {
     const reviewed = { ...priceReview, reviewed: true }
     if (!local(PRICE_BACKUP_PREFIX + hash, JSON.stringify(reviewed))) throw new Error('The price review could not be saved on this browser.')
     setPriceReview(reviewed)
-  }, [userEmail, priceReview, shownPriceReview, accountReview, acknowledgedSettings, settings.price_review, adopt, show])
+  }, [userEmail, priceReview, shownPriceReview, accountReview, queuedPriceChanges, adopt, show, retrySync])
 
   return { settings, saveSettings, isReady, choices, saveInvoiceChoice, choiceConflicts, resolveChoice,
     localCopy, applyLocalCopy, keepSavedCopy, revision, syncNotice, retrySync, priceReview: shownPriceReview, acknowledgePrices }
