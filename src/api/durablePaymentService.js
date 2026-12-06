@@ -62,7 +62,7 @@ export async function prepareDurableLink(repository, owner, input, { webhookUrl,
   if (input.previewImage != null && (typeof input.previewImage !== 'string' || input.previewImage.length > MAX_PREVIEW_IMAGE)) throw new ServiceError(400, 'Invalid preview image.')
   const { payload, title, image } = linkRequest(input, { maxName: 160 })
   if (!webhookUrl || !apiKey) throw new ServiceError(503, 'Payment integration is not configured.')
-  const inputs = linkInputs({ payerName: input.studentName, phone: input.phone, lessonStudent: input.lessonStudent, paymentProfile: input.paymentProfile, invoiceDescription: input.invoiceDescription })
+  const inputs = linkInputs({ payerName: input.studentName, phone: input.phone, lessonStudent: input.lessonStudent, paymentProfile: input.paymentProfile, invoiceDescription: input.invoiceDescription, numberOfLessons: input.numberOfLessons })
   const details = { title, image: image ?? null, inputs }
   const request = await repository.claimRequest(owner, input, details)
   const present = async (link, saved = request) => link && presentLink(link, { title: saved.link_title ?? title, image: saved.link_image ?? image }, { linkSecret, baseUrl })

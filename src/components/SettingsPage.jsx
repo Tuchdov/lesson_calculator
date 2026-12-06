@@ -9,8 +9,9 @@ import { downloadBlob } from '../lib/csvExport.js'
 import styles from './SettingsPage.module.css'
 
 const DURATION_LABELS = { '60': '60 min', '45': '45 min', '30': '30 min' }
-// Sample student for the invoice preview and its length check.
+// Sample values for the previews and the invoice length check.
 const SAMPLE_STUDENT = 'דנה לוי'
+const SAMPLE_LESSON_COUNT = 4
 
 /**
  * The default prices to start editing from: the saved ones when both tiers are
@@ -109,7 +110,7 @@ export function SettingsPage({ config, settings, onSave, getAccessToken, exportD
   const handleSave = async () => {
     if (submitting.current) return
     const invoice = invoiceTemplate.trim()
-    if (invoice && !fitsInvoiceLimit(SAMPLE_STUDENT, invoice)) {
+    if (invoice && !fitsInvoiceLimit(SAMPLE_STUDENT, invoice, SAMPLE_LESSON_COUNT)) {
       setInvoiceTooLong(true)
       return
     }
@@ -178,8 +179,8 @@ export function SettingsPage({ config, settings, onSave, getAccessToken, exportD
   }
 
 
-  const preview = buildPaymentMessage(SAMPLE_STUDENT, 300, currentMonthKey(), messageTemplate, 4)
-  const invoicePreview = buildGrowDescription(SAMPLE_STUDENT, currentMonthKey(), invoiceTemplate.trim() || undefined)
+  const preview = buildPaymentMessage(SAMPLE_STUDENT, 300, currentMonthKey(), messageTemplate, SAMPLE_LESSON_COUNT)
+  const invoicePreview = buildGrowDescription(SAMPLE_STUDENT, currentMonthKey(), invoiceTemplate.trim(), SAMPLE_LESSON_COUNT)
 
   return (
     <div className={styles.page}>
@@ -255,7 +256,7 @@ export function SettingsPage({ config, settings, onSave, getAccessToken, exportD
         </div>
         <p className={styles.tokenHint}>
           The description on the payment page and invoice. Use{' '}
-          <code>{'{student}'}</code> and <code>{'{month}'}</code> — they're
+          <code>{'{student}'}</code>, <code>{'{month}'}</code>, and <code>{'{lessons}'}</code> — they're
           replaced automatically per student. Leave empty for the built-in
           wording. A student's own invoice text on the Custom Prices page
           replaces this.
@@ -271,7 +272,7 @@ export function SettingsPage({ config, settings, onSave, getAccessToken, exportD
           value={invoiceTemplate}
           onChange={e => { setInvoiceTemplate(e.target.value); setInvoiceTooLong(false); setSaved(false) }}
         />
-        {invoiceTooLong && <span id="default-invoice-error" className={styles.fieldError}>Too long: at most {MAX_INVOICE_DESCRIPTION} characters once the name and month are filled in</span>}
+        {invoiceTooLong && <span id="default-invoice-error" className={styles.fieldError}>Use at most {MAX_INVOICE_DESCRIPTION} characters after the placeholders are filled in.</span>}
         <div className={styles.previewWrap}>
           <span className={styles.previewLabel}>Preview</span>
           <pre className={styles.preview} dir="rtl">{invoicePreview}</pre>

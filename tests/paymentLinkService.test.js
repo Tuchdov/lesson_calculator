@@ -287,19 +287,20 @@ Deno.test('createPaymentLink: sends number_of_lessons, payment_profile and a ren
     fetchImpl,
     numberOfLessons: 4,
     paymentProfile: ' extended ',
-    invoiceDescription: 'ייעוץ קולי - {student} - {month}',
+    invoiceDescription: 'ייעוץ קולי - {student} - {month} - {lessons} שיעורים',
   }))
   assertEquals(captured.body.number_of_lessons, 4)
   assertEquals(captured.body.payment_profile, 'extended')
-  assertEquals(captured.body.invoice_description, 'ייעוץ קולי - רחל כהן - אוגוסט')
-  assertEquals(captured.body.description, 'ייעוץ קולי - רחל כהן - אוגוסט')
+  assertEquals(captured.body.invoice_description, 'ייעוץ קולי - רחל כהן - אוגוסט - 4 שיעורים')
+  assertEquals(captured.body.description, 'ייעוץ קולי - רחל כהן - אוגוסט - 4 שיעורים')
 })
 
 // Value: protects=a review-only row (0 standard lessons, fixed price) still mints a link carrying number_of_lessons: 0; fails_when=validation or payload uses truthiness (!n / n ? ...); why_new=only 4 and undefined were tested; seam=none
 Deno.test('createPaymentLink: zero lessons is valid and sent as number_of_lessons 0', async () => {
   const { captured, fetchImpl } = captureMakeBody()
-  await createPaymentLink(baseArgs({ fetchImpl, numberOfLessons: 0 }))
+  await createPaymentLink(baseArgs({ fetchImpl, numberOfLessons: 0, invoiceDescription: '{lessons} שיעורים' }))
   assertEquals(captured.body.number_of_lessons, 0)
+  assertEquals(captured.body.invoice_description, '0 שיעורים')
 })
 
 // Value: protects=Hebrew profile names reach the Make router; blank per-student fields fall back to defaults; fails_when=pattern loses \p{L}/u, or whitespace-only text is sent as custom; why_new=only latin profile and real template tested; seam=none
@@ -395,7 +396,8 @@ Deno.test('createPaymentLink: with a link secret, returns a signed /api/pay link
   const { link } = await createPaymentLink(baseArgs({
     fetchImpl,
     lessonStudent: 'ענבר',
-    invoiceDescription: 'ייעוץ - {student} - {month}',
+    numberOfLessons: 12,
+    invoiceDescription: 'ייעוץ - {student} - {month} - {lessons} שיעורים',
     linkSecret: 'secret',
     baseUrl: 'https://calc.example.com',
   }))
@@ -403,7 +405,7 @@ Deno.test('createPaymentLink: with a link secret, returns a signed /api/pay link
   const params = Object.fromEntries(new URL(link).searchParams)
   assertEquals(await readPaymentLink(params, 'secret'), {
     growUrl: 'https://pay.grow.link/abc~123',
-    title: 'ייעוץ - ענבר - אוגוסט',
+    title: 'ייעוץ - ענבר - אוגוסט - 12 שיעורים',
   })
 })
 

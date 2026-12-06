@@ -219,8 +219,8 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
     const studentName = payerName(details, row)
     const lessonStudent = lessonStudentName(row)
     const invoiceDescription = invoiceTemplateFor(details, defaultInvoiceDescription)
-    const inputs = linkInputs({ payerName: studentName, phone: details.phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription })
     const numberOfLessons = row.billing_only ? undefined : billedLessonCount(row, reviewResolutions, shownMonth)
+    const inputs = linkInputs({ payerName: studentName, phone: details.phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription, numberOfLessons })
     return { studentName, phone: details.phone, lessonStudent, paymentProfile: details.payment_profile, invoiceDescription, numberOfLessons, previewImage, inputs }
   }
 

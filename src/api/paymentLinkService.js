@@ -72,8 +72,8 @@ function validNumberOfLessons(value) {
  * invoice; lessonStudent is whose lessons they are (the child), used for the
  * product line and the description's {student}. paymentProfile picks which
  * branch of the Make scenario runs (e.g. a student paying with Bit);
- * invoiceDescription is a per-student {student}/{month} template replacing the
- * default description. previewImage is the Settings photo shown in WhatsApp's
+ * invoiceDescription is a {student}/{month}/{lessons} template replacing the
+ * built-in description. previewImage is the Settings photo shown in WhatsApp's
  * preview; one that isn't ours is dropped when the link is wrapped. All
  * optional so a cached older tab keeps working.
  * @param {object} input studentName, lessonStudent, phone, month,
@@ -112,7 +112,7 @@ export function linkRequest({ studentName, phone, month, numberOfLessons, paymen
     throw new ServiceError(400, 'Invalid invoice description.')
   }
   const customDescription = invoiceDescription?.trim()
-    ? buildGrowDescription(student, month, invoiceDescription)
+    ? buildGrowDescription(student, month, invoiceDescription, numberOfLessons)
     : ''
   if (customDescription.length > MAX_INVOICE_DESCRIPTION) {
     throw new ServiceError(400, 'Invoice description is too long.')

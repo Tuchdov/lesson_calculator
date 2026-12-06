@@ -35,6 +35,15 @@ function studentRow(student) {
 }
 
 /**
+ * The lesson count a link was minted with, from its linkInputs() fingerprint.
+ * @param {object} [request] The student's payment request.
+ * @returns {(number | undefined)} The count, if the invoice text used it.
+ */
+function linkedLessonCount(request) {
+  try { return JSON.parse(request?.inputs ?? '{}').lessons } catch { return undefined }
+}
+
+/**
  * Whether a row belongs under a filter chip.
  * @param {string} filter action, paid or all.
  * @param {string} status The row's status.
@@ -275,7 +284,9 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
   const stale = !!billing.error || billing.loading
   const name = payerName(details, studentRow(student))
   const inputs = linkInputs({ payerName: name, phone: details.phone, lessonStudent: lessonStudentName(studentRow(student)),
-    paymentProfile: details.payment_profile, invoiceDescription: invoiceTemplateFor(details, defaultInvoiceDescription) })
+    paymentProfile: details.payment_profile, invoiceDescription: invoiceTemplateFor(details, defaultInvoiceDescription),
+    // The billed count isn't known here; the saved invoice fixes it, so reuse the link's.
+    numberOfLessons: linkedLessonCount(student.request) })
   const link = stale || paused ? null : usableBillingLink(student.request, inputs)
   const message = buildReminderMessage(name, formatShekels(student.remainingAgorot), link ?? undefined)
   const settled = status === 'paid' || status === 'not_billed'

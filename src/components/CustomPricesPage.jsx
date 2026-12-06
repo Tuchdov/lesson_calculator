@@ -467,12 +467,12 @@ export function CustomPricesPage({ settings, onSave, availableStudents = [], onD
                   aria-describedby={invoiceErrors[student] ? fieldId('invoice-error') : undefined}
                   className={`${styles.input} ${invoiceErrors[student] ? styles.phoneInputError : ''}`}
                   placeholder={settings?.default_invoice_description?.trim() || DEFAULT_INVOICE_PLACEHOLDER}
-                  title="Replaces the default invoice text from Settings. {student} (the student) and {month} are filled in."
+                  title="Replaces the default invoice text from Settings. {student}, {month}, and {lessons} are filled in."
                   value={extra.invoice_description ?? ''}
                   onChange={e => handleExtra(student, 'invoice_description', e.target.value)}
                   dir="rtl"
                 />
-                {invoiceErrors[student] && <span id={fieldId('invoice-error')} className={styles.phoneError}>Too long: at most {MAX_INVOICE_DESCRIPTION} characters once the name and month are filled in</span>}
+                {invoiceErrors[student] && <span id={fieldId('invoice-error')} className={styles.phoneError}>Use at most {MAX_INVOICE_DESCRIPTION} characters after the placeholders are filled in.</span>}
               </div>
             </div>
             <details className={styles.messageDetails}>

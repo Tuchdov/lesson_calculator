@@ -198,15 +198,16 @@ export function isValidPaymentProfile(profile) {
  * @param {string} studentName The student, for {student}.
  * @param {string} monthStr Month key.
  * @param {string} [template] Per-student template.
+ * @param {number} [numberOfLessons] Billed lesson count, for {lessons}.
  * @returns {string} The one-line description.
  */
-export function buildGrowDescription(studentName, monthStr, template) {
+export function buildGrowDescription(studentName, monthStr, template, numberOfLessons) {
   const monthName = monthNameFromKey(monthStr)
   if (!template) return `תשלום עבור שיעורי שירה - ${studentName} - ${monthName}`
   // One pass, so a name that itself contains "{month}" is not substituted again.
-  const values = { student: studentName ?? '', month: monthName ?? '' }
+  const values = { student: studentName ?? '', month: monthName ?? '', lessons: String(numberOfLessons ?? '') }
   return template
-    .replace(/\{(student|month)\}/g, (_, token) => values[token])
+    .replace(/\{(student|month|lessons)\}/g, (_, token) => values[token])
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -230,10 +231,11 @@ const ALL_MONTHS = Array.from({ length: 12 }, (_, i) => `2000-${String(i + 1).pa
  * it fits in the month with the longest name.
  * @param {string} studentName The student.
  * @param {string} template The invoice template.
+ * @param {number} [numberOfLessons=4] Sample count for Settings validation.
  * @returns {boolean} Whether it fits every month.
  */
-export function fitsInvoiceLimit(studentName, template) {
-  return ALL_MONTHS.every(m => buildGrowDescription(studentName, m, template).length <= MAX_INVOICE_DESCRIPTION)
+export function fitsInvoiceLimit(studentName, template, numberOfLessons = 4) {
+  return ALL_MONTHS.every(m => buildGrowDescription(studentName, m, template, numberOfLessons).length <= MAX_INVOICE_DESCRIPTION)
 }
 
 // --- Shared hashed-record storage ------------------------------------------
@@ -405,10 +407,10 @@ export async function savePaymentLink(email, month, student, link, amount, input
  * fields are dropped, so a link from before fingerprints existed (minted with
  * the defaults) still matches a student who uses the defaults.
  * @param {object} fields payerName, phone, lessonStudent, paymentProfile and
- *   invoiceDescription.
+ *   invoiceDescription and numberOfLessons.
  * @returns {string} A JSON fingerprint.
  */
-export function linkInputs({ payerName, phone, lessonStudent, paymentProfile, invoiceDescription }) {
+export function linkInputs({ payerName, phone, lessonStudent, paymentProfile, invoiceDescription, numberOfLessons }) {
   const fields = {
     payer: (payerName ?? '').trim(),
     phone: normalizePhoneForGrow(phone),
@@ -418,12 +420,14 @@ export function linkInputs({ payerName, phone, lessonStudent, paymentProfile, in
   }
   if (!fields.profile || fields.profile === DEFAULT_PAYMENT_PROFILE) delete fields.profile
   if (!fields.invoice) delete fields.invoice
+  if (fields.invoice?.includes('{lessons}')) fields.lessons = numberOfLessons
   return JSON.stringify(fields)
 }
 
 /**
  * A stored link is reusable only if it was minted for the amount currently due
- * (decision 5) and with the same payer, phone, profile and invoice text. Looked
+ * (decision 5) and with the same payer, phone, profile and invoice text
+ * (including any lesson count in that text). Looked
  * up under every spelling of the row's student (invoiceRecord). A link saved
  * before fingerprints existed stays usable while the student still uses the
  * default profile and invoice text. Its payer is unknown (main minted it with
