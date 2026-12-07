@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { formatMoney, formatShekels, toAgorot, normalizeAlias } from '../lib/billing.js'
 import { buildReminderMessage, buildWhatsAppUrl } from '../lib/whatsapp.js'
-import { COPY } from '../lib/copy.js'
+import { COPY, LINK_RESEND_TEMPLATE } from '../lib/copy.js'
 import styles from './BillingActions.module.css'
 
 /**
@@ -81,10 +81,11 @@ export function BillingActions({ student, billing, previewCharge, defaultOpen = 
       await billing.refresh()
     } finally { setBusy(false) }
   }
-  // A historical link charges what it was made for, so the reminder quotes
-  // that amount. Sending it doesn't clear the hold; that waits for Grow.
+  // A historical link charges what it was made for, so the message quotes
+  // that amount as the link's, not as the balance. Sending it doesn't clear
+  // the hold; that waits for Grow.
   const sendLegacy = link => {
-    const message = buildReminderMessage(contact.payer, formatShekels(link.amountAgorot), link.url)
+    const message = buildReminderMessage(contact.payer, formatShekels(link.amountAgorot), link.url, LINK_RESEND_TEMPLATE)
     window.open(buildWhatsAppUrl(contact.phone, message), '_blank', 'noopener')
   }
   return (

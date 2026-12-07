@@ -164,6 +164,7 @@ it('sends a historical link in WhatsApp with its own amount', () => {
   const text = url.searchParams.get('text')
   expect(text).toContain('Rina')
   expect(text).toContain('₪300')
+  expect(text).not.toMatch(/יתרה/)
   expect(text).toContain('https://pay.grow.link/old')
   expect(billing.action).not.toHaveBeenCalled()
 })

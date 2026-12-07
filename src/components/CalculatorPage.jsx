@@ -103,7 +103,8 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
     const load = () => loadAlternativeLinks(userEmail).then(links => {
       if (!active) return
       setAlternativeLinks(previous => {
-        const merged = { ...links }
+        // A malformed stored entry (null, say) is dropped rather than kept.
+        const merged = Object.fromEntries(Object.entries(links).filter(([, entry]) => entry?.link))
         if (previous.owner === userEmail) {
           for (const [key, entry] of Object.entries(previous.links)) {
             if (!(merged[key]?.savedAt >= entry.savedAt)) merged[key] = entry

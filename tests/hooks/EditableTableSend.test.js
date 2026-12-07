@@ -200,6 +200,17 @@ describe('EditableTable alternative link', () => {
     expect(screen.queryByText(/📱 שלח קישור חלופי/) !== null).toBe(offered)
   })
 
+  // Value: protects=a saved entered link can be sent while Billing refreshes its saved records, but not before the first load prices it; fails_when=the send waits on any Billing load, or runs with no records to price the amount; why_new=CodeRabbit on PR 24; seam=billing.loading
+  it('offers a saved entered link during a Billing refresh but not the first load', () => {
+    const inputs = linkInputs({ payerName: 'Dana Levy', phone: '050-1234567', lessonStudent: 'Dana Levy' })
+    const entry = { link: 'https://calc.example.com/api/pay?saved', inputs, version: 1, agorot: 20000, savedAt: Date.UTC(2026, 11, 4) }
+    const { rerender } = render(createElement(EditableTable, baseProps({ rows: [cleanRow], billing: { ...billing, loading: true, savedAlternativeLink: () => entry } })))
+    fireEvent.click(screen.getByText('קישור חלופי ✓'))
+    expect(screen.getByText(/📱 שלח קישור חלופי/).disabled).toBe(false)
+    rerender(createElement(EditableTable, baseProps({ rows: [cleanRow], billing: { ...billing, data: null, loading: true, savedAlternativeLink: () => entry } })))
+    expect(screen.getByText('קישור חלופי ✓').disabled).toBe(true)
+  })
+
   // Value: protects=an unbilled row never offers a saved link once its charge is zero; fails_when=the amount check is skipped for rows without a billing student, sending ₪0 with an old link; why_new=CodeRabbit on PR 24; seam=billing.savedAlternativeLink
   it('does not offer a saved link on an unbilled row whose charge is now zero', () => {
     const inputs = linkInputs({ payerName: 'Dana Levy', phone: '050-1234567', lessonStudent: 'Dana Levy' })
