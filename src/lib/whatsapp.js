@@ -113,9 +113,10 @@ export function buildWhatsAppUrl(phone, message) {
  * @param {string} payerName Who the message greets.
  * @param {number} amount Amount still owed, in shekels.
  * @param {string} [link] The payment link.
+ * @param {string} [template] Message template; the balance reminder by default.
  * @returns {string} The message.
  */
-export function buildReminderMessage(payerName, amount, link) {
-  const rendered = renderMessageTemplate(REMINDER_TEMPLATE, { payerName, amount })
+export function buildReminderMessage(payerName, amount, link, template = REMINDER_TEMPLATE) {
+  const rendered = renderMessageTemplate(template, { payerName, amount })
   return link ? rendered.replaceAll('{link}', () => link) : rendered.replace(/\n?\{link\}/g, '')
 }

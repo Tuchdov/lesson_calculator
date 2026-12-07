@@ -132,6 +132,145 @@ describe('EditableTable with a ready link', () => {
   })
 })
 
+describe('EditableTable alternative link', () => {
+  const enter = async value => {
+    fireEvent.click(screen.getByText('קישור חלופי'))
+    fireEvent.change(screen.getByLabelText('קישור Grow חלופי:'), { target: { value } })
+    await act(async () => { fireEvent.click(screen.getByText('שמור')) })
+  }
+
+  // Value: protects=while an entered link is being wrapped, no second link can be prepared or entered for the row, and the shared row status always clears; fails_when=the saving flag is dropped from busy or the finally block stops clearing progress; why_new=alternative links moved onto the billing ledger's row state; seam=billing.alternativeLink
+  it.each(['success', 'failure'])('blocks competing actions while saving and clears progress on %s', async outcome => {
+    let resolveRequest, rejectRequest
+    const alternativeLink = vi.fn(() => new Promise((resolve, reject) => { resolveRequest = resolve; rejectRequest = reject }))
+    const props = baseProps({ billing: { ...billing, alternativeLink } })
+    render(createElement(EditableTable, props))
+    await enter('https://pay.grow.link/replacement')
+    // This shared status also excludes the invoice from Prepare all links;
+    // the row's prepare and save buttons show progress (…) meanwhile.
+    expect(props.onRowStatusChange).toHaveBeenLastCalledWith('Dana Levy', 'loading')
+    for (const button of [...screen.getAllByText('…'), screen.getByText('קישור חלופי')]) {
+      expect(button.disabled).toBe(true)
+      fireEvent.click(button)
+    }
+    expect(alternativeLink).toHaveBeenCalledTimes(1)
+    expect(billing.prepare).not.toHaveBeenCalled()
+    await act(async () => {
+      if (outcome === 'success') resolveRequest('https://calc.example.com/api/pay?replacement')
+      else rejectRequest(new Error('Wrapping failed'))
+    })
+    expect(props.onRowStatusChange).toHaveBeenLastCalledWith('Dana Levy', null)
+    expect(screen.getByText(PREPARE).disabled).toBe(false)
+    if (outcome === 'failure') {
+      expect(screen.getByRole('alert').textContent).toBe('Wrapping failed')
+      expect(screen.queryByText('📱 שלח קישור חלופי')).toBeNull()
+    }
+  })
+
+  // Value: protects=the teacher can send one student a Grow link made outside the app, wrapped for the WhatsApp preview, for the balance owed, without preparing a ledger link; fails_when=the entered link isn't sent through billing.alternativeLink with the row's invoice fields, or the message uses another link or amount; why_new=per-student links on top of the billing ledger; seam=billing.alternativeLink
+  it('wraps the entered link and sends it in WhatsApp', async () => {
+    const wrapped = 'https://calc.example.com/api/pay?g=alternative&t=title&s=signature'
+    const saved = {}
+    const alternativeLink = vi.fn(async (row, link, _url, agorot) => { saved[row.student] = { link: wrapped, inputs: link.inputs, version: 1, agorot, savedAt: Date.UTC(2026, 11, 6) } })
+    const props = baseProps({ billing: { ...billing, alternativeLink, savedAlternativeLink: row => saved[row.student] }, defaultMessage: '₪{amount} {link}' })
+    const { rerender } = render(createElement(EditableTable, props))
+    await enter('https://pay.grow.link/alternative')
+    expect(alternativeLink).toHaveBeenCalledWith(cleanRow, expect.objectContaining({ studentName: 'Dana Levy', phone: '050-1234567' }), 'https://pay.grow.link/alternative', 20000)
+    expect(billing.prepare).not.toHaveBeenCalled()
+    rerender(createElement(EditableTable, { ...props }))
+    fireEvent.click(screen.getByText(/📱 שלח קישור חלופי · 6\.12/))
+    expect(new URL(window.open.mock.calls[0][0]).searchParams.get('text')).toBe(`₪200 ${wrapped}`)
+  })
+
+  // Value: protects=a link entered days ago can still be sent, but never once the payer/invoice text, the saved invoice or the balance changed; fails_when=usableAlternativeLink stops checking inputs, version or the remaining balance, resending a stale or paid link; why_new=entered links are now kept in the browser; seam=billing.savedAlternativeLink
+  it.each([
+    ['still fits the row', {}, {}, true],
+    ['was made for other payment details', { inputs: 'other' }, {}, false],
+    ['predates a changed saved invoice', { version: 0 }, {}, false],
+    ['is for a balance already paid', {}, { remainingAgorot: 0 }, false],
+    ['is for a balance since changed', {}, { remainingAgorot: 15000 }, false],
+    ['was saved without an amount', { agorot: undefined }, {}, false],
+  ])('a saved entered link that %s is offered: %s', (_label, entryChange, studentChange, offered) => {
+    const inputs = linkInputs({ payerName: 'Dana Levy', phone: '050-1234567', lessonStudent: 'Dana Levy' })
+    const entry = { link: 'https://calc.example.com/api/pay?saved', inputs, version: 1, agorot: 20000, savedAt: Date.UTC(2026, 11, 4), ...entryChange }
+    const row = { ...cleanRow, billingStudent: { ...cleanRow.billingStudent, ...studentChange } }
+    render(createElement(EditableTable, baseProps({ rows: [row], billing: { ...billing, savedAlternativeLink: () => entry } })))
+    expect(screen.queryByText('קישור חלופי ✓') !== null).toBe(offered)
+    fireEvent.click(screen.getByText(offered ? 'קישור חלופי ✓' : 'קישור חלופי'))
+    expect(screen.queryByText(/📱 שלח קישור חלופי/) !== null).toBe(offered)
+  })
+
+  // Value: protects=a saved entered link can be sent while Billing refreshes its saved records, but not before the first load prices it; fails_when=the send waits on any Billing load, or runs with no records to price the amount; why_new=CodeRabbit on PR 24; seam=billing.loading
+  it('offers a saved entered link during a Billing refresh but not the first load', () => {
+    const inputs = linkInputs({ payerName: 'Dana Levy', phone: '050-1234567', lessonStudent: 'Dana Levy' })
+    const entry = { link: 'https://calc.example.com/api/pay?saved', inputs, version: 1, agorot: 20000, savedAt: Date.UTC(2026, 11, 4) }
+    const { rerender } = render(createElement(EditableTable, baseProps({ rows: [cleanRow], billing: { ...billing, loading: true, savedAlternativeLink: () => entry } })))
+    fireEvent.click(screen.getByText('קישור חלופי ✓'))
+    expect(screen.getByText(/📱 שלח קישור חלופי/).disabled).toBe(false)
+    rerender(createElement(EditableTable, baseProps({ rows: [cleanRow], billing: { ...billing, data: null, loading: true, savedAlternativeLink: () => entry } })))
+    expect(screen.getByText('קישור חלופי ✓').disabled).toBe(true)
+  })
+
+  // Value: protects=an unbilled row never offers a saved link once its charge is zero; fails_when=the amount check is skipped for rows without a billing student, sending ₪0 with an old link; why_new=CodeRabbit on PR 24; seam=billing.savedAlternativeLink
+  it('does not offer a saved link on an unbilled row whose charge is now zero', () => {
+    const inputs = linkInputs({ payerName: 'Dana Levy', phone: '050-1234567', lessonStudent: 'Dana Levy' })
+    const entry = { link: 'https://calc.example.com/api/pay?saved', inputs, version: null, agorot: 20000, savedAt: Date.UTC(2026, 11, 4) }
+    const row = { ...cleanRow, lessons_60: 0, amount_due: 0, billingStudent: undefined }
+    render(createElement(EditableTable, baseProps({ rows: [row], billing: { ...billing, savedAlternativeLink: () => entry } })))
+    expect(screen.queryByText('קישור חלופי ✓')).toBeNull()
+  })
+
+  // Value: protects=earlier debt on a row with only saved debt can still be collected with an entered link; fails_when=the alternative link reuses editLocked, which is always true for billing_only rows; why_new=CodeRabbit on PR 24; seam=billing.alternativeLink
+  it('lets a row with only saved debt save an entered link', async () => {
+    const alternativeLink = vi.fn(async () => {})
+    const row = { ...cleanRow, lessons_60: 0, amount_due: 0, billing_only: true }
+    render(createElement(EditableTable, baseProps({ rows: [row], billing: { ...billing, alternativeLink } })))
+    await enter('https://pay.grow.link/debt')
+    expect(alternativeLink).toHaveBeenCalledWith(row, expect.anything(), 'https://pay.grow.link/debt', 20000)
+  })
+
+  // Value: protects=a successful retry clears the earlier failure, and a URL can't be edited (then lost) while one is saving; fails_when=the error is only cleared on edit, or the input stays writable while saving; why_new=CodeRabbit on PR 24; seam=billing.alternativeLink
+  it('clears an earlier failure on retry and locks the input while saving', async () => {
+    let resolveRequest
+    const alternativeLink = vi.fn()
+      .mockRejectedValueOnce(new Error('Wrapping failed'))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveRequest = resolve }))
+    render(createElement(EditableTable, baseProps({ billing: { ...billing, alternativeLink } })))
+    await enter('https://pay.grow.link/retry')
+    expect(screen.getByRole('alert').textContent).toBe('Wrapping failed')
+    await act(async () => { fireEvent.click(screen.getByText('שמור')) })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByLabelText('קישור Grow חלופי:').readOnly).toBe(true)
+    await act(async () => resolveRequest())
+    expect(screen.getByLabelText('קישור Grow חלופי:').readOnly).toBe(false)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  // Value: protects=no ₪0 message goes out with an entered link; fails_when=the amount check is dropped; why_new=CodeRabbit on PR 24; seam=none
+  it('does not offer an entered link when nothing is owed', () => {
+    render(createElement(EditableTable, baseProps({ rows: [{ ...cleanRow, billingStudent: { ...saved('Dana Levy'), remainingAgorot: 0 } }] })))
+    expect(screen.getByText('קישור חלופי').disabled).toBe(true)
+  })
+
+  // Value: protects=the teacher can send an old Grow link while the student still has an open ledger link; fails_when=an open request blocks the alternative link; why_new=the teacher resends old open links; seam=billing.alternativeLink
+  it('allows an entered link while a ledger link is open', async () => {
+    const alternativeLink = vi.fn(async () => {})
+    const row = { ...cleanRow, billingStudent: saved('Dana Levy', { state: 'ready', link: 'https://pay.grow.link/open' }) }
+    render(createElement(EditableTable, baseProps({ rows: [row], billing: { ...billing, alternativeLink } })))
+    await enter('https://pay.grow.link/old')
+    expect(alternativeLink).toHaveBeenCalledTimes(1)
+  })
+
+  // Value: protects=a link that isn't a Grow payment link is never sent to the server; fails_when=the client-side check is dropped; why_new=carried over from the original alternative link; seam=billing.alternativeLink
+  it('rejects a link that is not a Grow payment link', async () => {
+    const alternativeLink = vi.fn()
+    render(createElement(EditableTable, baseProps({ billing: { ...billing, alternativeLink } })))
+    await enter('https://example.com/pay')
+    expect(alternativeLink).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert').textContent).toMatch(/pay\.grow\.link/)
+  })
+})
+
 describe('EditableTable review answers while stale', () => {
   const reviewRow = { ...cleanRow, review_items: [reviewItem] }
   const stored = { [`${month}:Dana Levy:e1`]: { mode: 'free' } }

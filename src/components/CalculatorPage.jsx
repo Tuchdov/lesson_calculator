@@ -1,5 +1,5 @@
 import { unitAgorot, pricesBeforeReview } from '../lib/invoicePrices.js'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useBilling } from '../hooks/useBilling.js'
 import { EditableTable } from './EditableTable.jsx'
 import { resolveRowPrices, effectiveStudentType, computeRowAmount, reviewResolution, detailsFor, billedLessonCount, payerName, lessonStudentName, applyLessonOverride, splitExcluded } from '../lib/rowPricing.js'
@@ -9,7 +9,8 @@ import { billingStatus, formatMoney, normalizeAlias } from '../lib/billing.js'
 import { sha256Hex } from '../lib/userSettings.js'
 import { billingRequest, paymentInput } from '../lib/billingClient.js'
 import { rowNeedsRecalc, DEFAULT_LESSON_KEYWORDS, DEFAULT_CANCELLED_KEYWORDS, DEFAULT_PAID_CANCELLATION_PHRASES, DEFAULT_MAKEUP_PHRASES } from '../lib/calendarPayments.js'
-import { requestPaymentLinks } from '../lib/paymentLinkClient.js'
+import { requestAlternativeLink, requestPaymentLinks } from '../lib/paymentLinkClient.js'
+import { ALTERNATIVE_KEY_PREFIX, ALTERNATIVE_LINKS_SAVED, loadAlternativeLinks, saveAlternativeLink } from '../lib/alternativeLinks.js'
 import { COPY } from '../lib/copy.js'
 import styles from './CalculatorPage.module.css'
 import { ImportWarning } from './ImportWarning.jsx'
@@ -90,6 +91,39 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
   const [actionError, setActionError] = useState(null)
   const [saving, setSaving] = useState(false)
   const invoiceRun = useRef(null)
+  // Entered Grow links saved in this browser (alternativeLinks.js), tagged
+  // with the account they were loaded for. Reloaded after every save, here or
+  // in another tab, so a save that finishes after leaving and reopening the
+  // calculator shows here. A reload keeps the newer of each link, so one kept
+  // only in memory (storage blocked) or saved while loading isn't lost.
+  const [alternativeLinks, setAlternativeLinks] = useState({ owner: null, links: {} })
+  useEffect(() => {
+    if (!userEmail) return
+    let active = true
+    const load = () => loadAlternativeLinks(userEmail).then(links => {
+      if (!active) return
+      setAlternativeLinks(previous => {
+        // A malformed stored entry (null, say) is dropped rather than kept.
+        const merged = Object.fromEntries(Object.entries(links).filter(([, entry]) => entry?.link))
+        if (previous.owner === userEmail) {
+          for (const [key, entry] of Object.entries(previous.links)) {
+            if (!(merged[key]?.savedAt >= entry.savedAt)) merged[key] = entry
+          }
+        }
+        return { owner: userEmail, links: merged }
+      })
+    })
+    const onSaved = event => { if (event.detail?.owner === userEmail) load() }
+    const onStorage = event => { if (event.key?.startsWith(ALTERNATIVE_KEY_PREFIX)) load() }
+    load()
+    window.addEventListener(ALTERNATIVE_LINKS_SAVED, onSaved)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      active = false
+      window.removeEventListener(ALTERNATIVE_LINKS_SAVED, onSaved)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [userEmail])
   // Link progress is owned by App so leaving the page mid-run keeps it
   // visible. It is keyed by month too, so an error from one month never shows
   // on another's table.
@@ -232,6 +266,21 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
       if (result.state !== 'ready' || !result.link) throw new Error(result.error || 'The payment request is unresolved. Review it in Grow before preparing another.')
     } finally { await billing.refresh() }
   }
+
+  // A Grow link the teacher entered for one student, wrapped for WhatsApp and
+  // kept in this browser so it can be sent later (alternativeLinks.js).
+  const alternativeLink = async (row, { studentName, phone, lessonStudent, paymentProfile, invoiceDescription, numberOfLessons, previewImage, inputs }, url, agorot) => {
+    const owner = userEmail
+    const link = await requestAlternativeLink(getAccessToken, { studentName, phone, lessonStudent, paymentProfile, invoiceDescription, numberOfLessons, previewImage, month: shownMonth, alternativeLink: url }, owner)
+    const key = invoiceKey(shownMonth, row.student)
+    const entry = { link, inputs, version: row.billingStudent?.currentVersion ?? null, agorot, savedAt: Date.now() }
+    // Before the first load (owner null) too; that load merges this in.
+    setAlternativeLinks(previous => previous.owner === owner || previous.owner === null ? { owner, links: { ...previous.links, [key]: entry } } : previous)
+    // A blocked store still leaves the link sendable until the page reloads.
+    try { await saveAlternativeLink(owner, key, entry) } catch { /* kept in memory */ }
+    return link
+  }
+  const savedAlternativeLink = row => alternativeLinks.owner === userEmail ? alternativeLinks.links[invoiceKey(shownMonth, row.student)] ?? null : null
 
   // Saving issues the month's invoices, so the amounts must be final: no open
   // review items, no name conflicts, and a calculation that is up to date.
@@ -490,7 +539,7 @@ export function CalculatorPage({ userEmail, getAccessToken, config, calendar, mo
           onTierOverrideChange={onTierOverrideChange}
           lessonOverrides={lessonOverrides}
           onLessonOverrideChange={onLessonOverrideChange}
-          billing={{ ...billing, prepare, aliasesConflict, collectionBlocked: priceReviewNeeded || choicesNeedReview || billing.importUnconfirmed, rowLink }}
+          billing={{ ...billing, prepare, alternativeLink, savedAlternativeLink, aliasesConflict, collectionBlocked: priceReviewNeeded || choicesNeedReview || billing.importUnconfirmed, rowLink }}
           prepareStatus={Object.fromEntries(tableRows.map(r => [r.student, prepareStatus?.[invoiceKey(shownMonth, r.student)]]))}
           onRowStatusChange={setRowStatus}
           sendBlocked={stale}

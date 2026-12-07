@@ -16,3 +16,29 @@ export async function requestPaymentLinks(getAccessToken, items, owner) {
   if (!Array.isArray(body.results) || body.results.length !== items.length) throw new Error('Invalid batch response')
   return body.results
 }
+
+/**
+ * Browser-side call that wraps a Grow link the teacher entered for one student
+ * (paymentLinkService.js wrapAlternativeLink). Nothing is saved in Billing.
+ * @param {Function} getAccessToken Supplies a valid Google access token.
+ * @param {object} input alternativeLink plus the rowLink() fields (payer,
+ *   phone, lesson student, profile, invoice text, lessons, preview photo).
+ * @param {string} owner The signed-in account.
+ * @returns {Promise<string>} The wrapped link to send.
+ */
+export async function requestAlternativeLink(getAccessToken, input, owner) {
+  const body = await billingRequest(getAccessToken, '/api/create-payment-link', input, { owner })
+  if (!isPublicLink(body.link)) throw new Error('Invalid link response')
+  return body.link
+}
+
+// An https link, or http on localhost, which the server only returns for a
+// sandbox BILLING_PUBLIC_ORIGIN (billingRuntime.js publicLinkOrigin).
+function isPublicLink(link) {
+  try {
+    const url = new URL(link)
+    return url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+  } catch {
+    return false
+  }
+}

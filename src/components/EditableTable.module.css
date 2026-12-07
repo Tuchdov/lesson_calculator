@@ -336,6 +336,20 @@
   font-family: var(--font-gs);
   padding: 7px 6px;
 }
+
+.alternativeLinkBtn {
+  display: block;
+  margin: 4px auto 0;
+  padding: 2px 6px;
+  border: 0;
+  background: none;
+  color: var(--md-blue);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.alternativeLinkBtn:hover { text-decoration: underline; }
+.alternativeLinkBtn:disabled { opacity: 0.5; cursor: default; }
 .btnCancelPhone:hover { color: var(--md-text); }
 .btnCancelPhone:focus-visible { outline: 2px solid var(--md-border); outline-offset: 2px; }
 

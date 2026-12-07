@@ -174,3 +174,24 @@ async function createVerifiedLink({ amount, webhookUrl, apiKey, linkSecret, base
 
   return { link: await wrapPaymentLink({ growUrl: link, title, image, baseUrl, secret: linkSecret }) }
 }
+
+const GROW_LINK = /^https:\/\/pay\.grow\.link\/[A-Za-z0-9~_-]{1,200}$/
+
+/**
+ * Wraps a Grow link the teacher created outside the app (in Grow's dashboard) in our
+ * signed /api/pay page, so WhatsApp's preview shows the invoice title and
+ * photo like a prepared link. Make isn't called and nothing is recorded in the
+ * billing ledger, so Grow's later payment report for this link arrives
+ * unmatched and is reviewed under Manage payments.
+ * @param {object} input alternativeLink plus the linkRequest fields.
+ * @param {object} options linkSecret and baseUrl.
+ * @returns {Promise<{link: string}>} The wrapped link to send.
+ */
+export async function wrapAlternativeLink({ alternativeLink, ...fields }, { linkSecret, baseUrl }) {
+  if (typeof alternativeLink !== 'string' || !GROW_LINK.test(alternativeLink)) {
+    throw new ServiceError(400, 'Invalid Grow link.')
+  }
+  const { title, image } = linkRequest(fields, { maxName: 160 })
+  if (!linkSecret || !baseUrl) throw new ServiceError(503, 'Payment link preview is not configured.')
+  return { link: await wrapPaymentLink({ growUrl: alternativeLink, title, image, baseUrl, secret: linkSecret }) }
+}

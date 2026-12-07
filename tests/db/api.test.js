@@ -99,6 +99,13 @@ test('real API adapters authenticate batches once, persist results, and protect 
   assert.equal(makeCalls, 2)
   assert.equal(response.body.results.every(r => r.state === 'ready'), true)
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_requests')).n, 2)
+  // An entered Grow link is wrapped for the signed-in teacher, outside the ledger.
+  response = await invoke(createLink, { headers, body: { studentName: 'Alice Smith', phone: '0501234567', month: '2026-08', alternativeLink: 'https://pay.grow.link/entered' } })
+  assert.equal(response.statusCode, 200)
+  assert.ok(response.body.link.startsWith('https://billing.example/api/pay?'))
+  assert.equal(makeCalls, 2)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_requests')).n, 2)
+  assert.equal((await invoke(createLink, { body: { alternativeLink: 'https://pay.grow.link/entered' } })).statusCode, 401)
   assert.equal((await invoke(billing, { method: 'GET', query: { month: '2026-08' } })).statusCode, 401)
   assert.equal((await invoke(notify, { method: 'GET' })).statusCode, 405)
   const notifyHeaders = { 'x-make-notify-secret': environment.MAKE_NOTIFY_SECRET }

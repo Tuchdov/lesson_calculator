@@ -1,6 +1,7 @@
 import { useState } from 'react'
-import { formatMoney, toAgorot, normalizeAlias } from '../lib/billing.js'
-import { COPY } from '../lib/copy.js'
+import { formatMoney, formatShekels, toAgorot, normalizeAlias } from '../lib/billing.js'
+import { buildReminderMessage, buildWhatsAppUrl } from '../lib/whatsapp.js'
+import { COPY, LINK_RESEND_TEMPLATE } from '../lib/copy.js'
 import styles from './BillingActions.module.css'
 
 /**
@@ -9,11 +10,12 @@ import styles from './BillingActions.module.css'
  * unlinked), and resolve
  * reports, holds and links after checking them in Grow.
  * @param {object} props student (billing view), billing (useBilling plus
- *   prepare), previewCharge (agorot the table shows now) and defaultOpen
- *   (start expanded).
+ *   prepare), previewCharge (agorot the table shows now), defaultOpen
+ *   (start expanded) and contact ({phone, payer}, to send a historical link
+ *   in WhatsApp).
  * @returns {import('react').ReactNode} The collapsible actions.
  */
-export function BillingActions({ student, billing, previewCharge, defaultOpen = false }) {
+export function BillingActions({ student, billing, previewCharge, defaultOpen = false, contact }) {
   const [form, setForm] = useState(null)
   const [amount, setAmount] = useState('')
   const [evidence, setEvidence] = useState('')
@@ -79,12 +81,20 @@ export function BillingActions({ student, billing, previewCharge, defaultOpen = 
       await billing.refresh()
     } finally { setBusy(false) }
   }
+  // A historical link charges what it was made for, so the message quotes
+  // that amount as the link's, not as the balance. Sending it doesn't clear
+  // the hold; that waits for Grow.
+  const sendLegacy = link => {
+    const message = buildReminderMessage(contact.payer, formatShekels(link.amountAgorot), link.url, LINK_RESEND_TEMPLATE)
+    window.open(buildWhatsAppUrl(contact.phone, message), '_blank', 'noopener')
+  }
   return (
     <details className={styles.actions} open={defaultOpen || undefined}>
       <summary>Manage payments</summary>
       {student.hold && <p role="status">{student.hold}</p>}
       {student.legacy.map(link => <p key={link.id}>Historical link ({link.month}): ₪{formatMoney(link.amountAgorot)}.
         {link.url && <label> Historical Grow URL <input readOnly value={link.url} /></label>}
+        {link.url && contact?.phone && <button type="button" onClick={() => sendLegacy(link)}>📱 Send in WhatsApp</button>}
         <button type="button" disabled={!!form || unavailable} onClick={() => open('resolveLegacy', { legacyId: link.id, providerClosed: true })}>Record paid / closed status checked in Grow</button>
       </p>)}
       {student.pending.map(report => (
