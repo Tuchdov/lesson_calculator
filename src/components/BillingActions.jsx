@@ -24,10 +24,10 @@ function HistoricalLinkSend({ link, contact, calculatedLessons }) {
 
   return (
     <>
-      {needsLessonCount && <label>Lessons in {link.month}
+      {needsLessonCount && <label>{COPY.manage.lessonsIn(link.month)}
         <input type="number" min="0" step="1" required value={lessonInput} onChange={event => setLessonDraft(event.target.value)} />
       </label>}
-      <button type="button" disabled={!canSend} onClick={send}>📱 Send in WhatsApp</button>
+      <button type="button" disabled={!canSend} onClick={send}>{COPY.manage.sendWhatsApp}</button>
     </>
   )
 }
@@ -122,59 +122,60 @@ export function BillingActions({ student, billing, previewCharge, defaultOpen = 
       await billing.refresh()
     } finally { setBusy(false) }
   }
+  const text = COPY.manage
   return (
-    <details className={styles.actions} open={defaultOpen || undefined}>
-      <summary>Manage payments</summary>
-      {student.hold && <p role="status">{student.hold}</p>}
-      {student.legacy.map(link => <p key={link.id}>Historical link ({link.month}): ₪{formatMoney(link.amountAgorot)}.
-        {link.url && <label> Historical Grow URL <input readOnly value={link.url} /></label>}
+    <details className={styles.actions} dir="rtl" open={defaultOpen || undefined}>
+      <summary>{text.summary}</summary>
+      {student.hold && <p role="status">{text.holds[student.hold] ?? student.hold}</p>}
+      {student.legacy.map(link => <p key={link.id}>{text.historical(link.month, formatMoney(link.amountAgorot))}
+        {link.url && <label> {text.historicalUrl} <input readOnly dir="ltr" value={link.url} /></label>}
         {link.url && contact?.phone && <HistoricalLinkSend link={link} contact={contact}
           calculatedLessons={calculation?.month === link.month && previewCharge === link.amountAgorot ? calculation.lessons : undefined}
         />}
-        <button type="button" disabled={!!form || unavailable} onClick={() => reviewLegacy(link)}>{reviewingLegacy && form.legacyId === link.id && busy ? 'Saving…' : 'Record paid / closed status checked in Grow'}</button>
+        <button type="button" disabled={!!form || unavailable} onClick={() => reviewLegacy(link)}>{reviewingLegacy && form.legacyId === link.id && busy ? text.saving : text.recordLegacy}</button>
       </p>)}
       {student.pending.map(report => (
         <p key={report.id}>
-          Grow transaction {report.transactionId}: ₪{formatMoney(report.amountAgorot)}
-          {report.statusCode === '2' && report.supported !== false ? <button type="button" disabled={!!form || unavailable} onClick={() => open('confirmEvent', { eventId: report.id })}>Confirm after checking Grow</button> : <span> — unsupported payment flow; review in Grow.</span>}
-          <button type="button" disabled={!!form || unavailable} onClick={() => open('resolveEvent', { eventId: report.id })}>Record report reconciled without posting</button>
+          {text.transaction(report.transactionId, formatMoney(report.amountAgorot))}
+          {report.statusCode === '2' && report.supported !== false ? <button type="button" disabled={!!form || unavailable} onClick={() => open('confirmEvent', { eventId: report.id })}>{text.confirmEvent}</button> : <span>{text.unsupported}</span>}
+          <button type="button" disabled={!!form || unavailable} onClick={() => open('resolveEvent', { eventId: report.id })}>{text.resolveEvent}</button>
         </p>
       ))}
       {[student.request, ...(student.reviewRequests ?? [])].filter(Boolean).map(request => (
         <div key={request.id}>
-          <p>Link: {request.state ?? 'needs review'}. {request.reviewReason}</p>
+          <p>{text.link(text.states[request.state ?? 'needs_review'] ?? request.state, request.reviewReason && (text.reviewReasons[request.reviewReason] ?? request.reviewReason))}</p>
           {request.results?.length ? request.results.map(result => (
-            <p key={result.id}>Grow process {result.processId}{result.amountAgorot != null && ` (₪${formatMoney(result.amountAgorot)})`}. <button type="button" disabled={!!form || unavailable} onClick={() => open('closeRequest', { requestId: request.id, resultId: result.id, providerClosed: true, dispatchSettled: true })}>Record closure checked in Grow</button></p>
-          )) : <button type="button" disabled={!!form || unavailable} onClick={() => open('closeRequest', { requestId: request.id, providerClosed: true, dispatchSettled: true })}>Record closure checked in Grow</button>}
+            <p key={result.id}>{text.process(result.processId, result.amountAgorot != null && formatMoney(result.amountAgorot))}<button type="button" disabled={!!form || unavailable} onClick={() => open('closeRequest', { requestId: request.id, resultId: result.id, providerClosed: true, dispatchSettled: true })}>{text.closeRequest}</button></p>
+          )) : <button type="button" disabled={!!form || unavailable} onClick={() => open('closeRequest', { requestId: request.id, providerClosed: true, dispatchSettled: true })}>{text.closeRequest}</button>}
         </div>
       ))}
       <button type="button" disabled={!!form || unavailable} onClick={() => open('recordManual')}>{COPY.billing.markPaid}</button>
-      {!student.invoices.some(i => i.month === '0001-01') && <button type="button" disabled={!!form || unavailable} onClick={() => open('openingBalance')}>Record reviewed opening balance</button>}
-      {currentInvoice && <button type="button" disabled={!!form || unavailable} onClick={() => open('adjustInvoice', { invoiceId: currentInvoice.id })}>Adjust saved charge</button>}
-      {student.invoices.filter(i => i.month === '0001-01').map(invoice => <button key={invoice.id} type="button" disabled={!!form || unavailable} onClick={() => open('adjustInvoice', { invoiceId: invoice.id })}>Adjust opening balance</button>)}
+      {!student.invoices.some(i => i.month === '0001-01') && <button type="button" disabled={!!form || unavailable} onClick={() => open('openingBalance')}>{text.openingBalance}</button>}
+      {currentInvoice && <button type="button" disabled={!!form || unavailable} onClick={() => open('adjustInvoice', { invoiceId: currentInvoice.id })}>{text.adjustCharge}</button>}
+      {student.invoices.filter(i => i.month === '0001-01').map(invoice => <button key={invoice.id} type="button" disabled={!!form || unavailable} onClick={() => open('adjustInvoice', { invoiceId: invoice.id })}>{text.adjustOpening}</button>)}
       <button type="button" disabled={!!form || unavailable} onClick={() => open('addAlias')}>{COPY.billing.linkName}</button>
-      {student.aliases?.length > 1 && student.aliases.filter(name => name !== normalizeAlias(student.name)).map(name => <p key={name}>Linked calendar name: {name}
-        <button type="button" disabled={!!form || unavailable} onClick={() => open('removeAlias', { alias: name })}>Unlink</button>
+      {student.aliases?.length > 1 && student.aliases.filter(name => name !== normalizeAlias(student.name)).map(name => <p key={name}>{text.linkedName(name)}
+        <button type="button" disabled={!!form || unavailable} onClick={() => open('removeAlias', { alias: name })}>{text.unlink}</button>
       </p>)}
       {student.payments.filter(p => p.netAgorot > 0).map(payment => <p key={payment.id}>
-        {payment.source} payment: ₪{formatMoney(payment.netAgorot)}{payment.creditAgorot > 0 && ` (₪${formatMoney(payment.creditAgorot)} unapplied)`}
+        {text.payment(text.sources[payment.source] ?? payment.source, formatMoney(payment.netAgorot))}{payment.creditAgorot > 0 && text.unapplied(formatMoney(payment.creditAgorot))}
         <button type="button" disabled={!!form || unavailable} onClick={() => open('reversePayment', { paymentId: payment.id })}>{COPY.billing.correct}</button>
       </p>)}
       {form && (!reviewingLegacy || error) && <form onSubmit={submit}>
-        {!reviewingLegacy && <p>{({ removeAlias: `Unlink “${form.alias}”: events under that name will bill on their own again. Records already saved stay with ${student.name}.`, confirmEvent: 'Check the transaction ID, amount, and final paid status in Grow, then record your evidence.', resolveEvent: 'Use only after checking Grow. This dismisses the report without changing balances. Record any real payment or refund separately first.', closeRequest: 'Confirm the Make execution is finished with no further creation retries, the link is closed in Grow, and no payment is in progress. Record evidence of all three checks.', reversePayment: 'This records a refund already made or a correction. It does not send money.', openingBalance: 'Enter only debt you have checked from before your first saved month. Existing links do not establish unpaid debt.' })[form.action]}</p>}
-        {['recordManual', 'reversePayment', 'adjustInvoice', 'openingBalance'].includes(form.action) && <label>Amount (₪) <input type="number" min="0" step="0.01" value={amount} disabled={busy || locked} onChange={e => setAmount(e.target.value)} required /></label>}
-        {form.action === 'recordManual' && <label>Payment source <select value={source} disabled={busy || locked} onChange={e => setSource(e.target.value)}><option value="bank">Bank transfer</option><option value="cash">Cash</option></select></label>}
-        {reviewingLegacy || form.action === 'removeAlias' ? null : form.action === 'addAlias' ? <label>New calendar name <input value={alias} disabled={busy || locked} onChange={e => setAlias(e.target.value)} required /></label> : <label>Evidence / reason <input value={evidence} minLength={5} maxLength={1000} disabled={busy || locked} onChange={e => setEvidence(e.target.value)} required /></label>}
-        {(!reviewingLegacy || !refused) && <button type="submit" disabled={busy || unavailable || refused}>{busy ? 'Saving…' : reviewingLegacy ? 'Retry saving' : 'Save checked record'}</button>}
+        {!reviewingLegacy && <p>{({ ...text.help, removeAlias: text.help.removeAlias(form.alias, student.name) })[form.action]}</p>}
+        {['recordManual', 'reversePayment', 'adjustInvoice', 'openingBalance'].includes(form.action) && <label>{text.amount} <input type="number" min="0" step="0.01" value={amount} disabled={busy || locked} onChange={e => setAmount(e.target.value)} required /></label>}
+        {form.action === 'recordManual' && <label>{text.source} <select value={source} disabled={busy || locked} onChange={e => setSource(e.target.value)}><option value="bank">{text.sources.bank}</option><option value="cash">{text.sources.cash}</option></select></label>}
+        {reviewingLegacy || form.action === 'removeAlias' ? null : form.action === 'addAlias' ? <label>{text.newAlias} <input value={alias} disabled={busy || locked} onChange={e => setAlias(e.target.value)} required /></label> : <label>{text.evidence} <input value={evidence} minLength={5} maxLength={1000} disabled={busy || locked} onChange={e => setEvidence(e.target.value)} required /></label>}
+        {(!reviewingLegacy || !refused) && <button type="submit" disabled={busy || unavailable || refused}>{busy ? text.saving : reviewingLegacy ? text.retry : text.save}</button>}
         {/* A locked save may have applied: until the refreshed records show
             whether it did, cancelling drops the action ID a retry replays. */}
         <button type="button" disabled={busy} onClick={() => {
-          if (locked && unavailable && !window.confirm('This save may already be recorded, and the records could not be refreshed. Cancel anyway? Check the records before entering it again.')) return
+          if (locked && unavailable && !window.confirm(text.confirmCancel)) return
           setForm(null)
-        }}>Cancel</button>
-        {error && <p role="alert">{error} Check the refreshed records before retrying.</p>}
-        {locked && <p role="status">This save may already be recorded. Retry with the same details to confirm it.</p>}
-        {refused && !reviewingLegacy && <button type="button" disabled={busy || unavailable} onClick={reopen}>I checked the refreshed records — reopen with them</button>}
+        }}>{text.cancel}</button>
+        {error && <p role="alert">{error} {text.checkRefreshed}</p>}
+        {locked && <p role="status">{text.mayBeRecorded}</p>}
+        {refused && !reviewingLegacy && <button type="button" disabled={busy || unavailable} onClick={reopen}>{text.reopen}</button>}
       </form>}
     </details>
   )

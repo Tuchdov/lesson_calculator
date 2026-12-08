@@ -66,8 +66,8 @@ it('uses the student message and historical link details from Manage payments', 
     defaultMessage: 'Default {link}',
     customerDetails: { 'Dana Levy': { phone: '050-1234567', message: 'Custom {first_name} {month} ₪{amount}' } },
   })))
-  fireEvent.click(screen.getByText('Manage payments'))
-  fireEvent.click(screen.getByRole('button', { name: /Send in WhatsApp/ }))
+  fireEvent.click(screen.getByText('ניהול תשלומים'))
+  fireEvent.click(screen.getByRole('button', { name: /שליחה בוואטסאפ/ }))
   const url = new URL(window.open.mock.calls[0][0])
   expect(url.searchParams.get('text')).toBe('Custom Dana פברואר ₪150\nhttps://pay.example/old')
 })
@@ -86,12 +86,12 @@ it('only prefills a historical lesson count for a matching calculated month and 
     defaultMessage: 'היו לנו {lessons} שיעורים סה״כ {amount} ש״ח',
   })
   const { rerender } = render(createElement(EditableTable, props))
-  fireEvent.click(screen.getByText('Manage payments'))
-  const [matching, differentAmount] = screen.getAllByLabelText('Lessons in 2026-03')
+  fireEvent.click(screen.getByText('ניהול תשלומים'))
+  const [matching, differentAmount] = screen.getAllByLabelText('שיעורים ב-2026-03')
   expect(matching.value).toBe('1')
   expect(differentAmount.value).toBe('')
-  expect(screen.getByLabelText('Lessons in 2026-02').value).toBe('')
-  fireEvent.click(screen.getAllByRole('button', { name: /Send in WhatsApp/ })[0])
+  expect(screen.getByLabelText('שיעורים ב-2026-02').value).toBe('')
+  fireEvent.click(screen.getAllByRole('button', { name: /שליחה בוואטסאפ/ })[0])
   const url = new URL(window.open.mock.calls[0][0])
   expect(url.searchParams.get('text')).toBe('היו לנו 1 שיעורים סה״כ 200 ש״ח\nhttps://pay.example/matching')
 
