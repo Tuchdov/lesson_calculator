@@ -72,6 +72,33 @@ it('uses the student message and historical link details from Manage payments', 
   expect(url.searchParams.get('text')).toBe('Custom Dana פברואר ₪150\nhttps://pay.example/old')
 })
 
+it('only prefills a historical lesson count for a matching calculated month and amount', () => {
+  const student = {
+    ...cleanRow.billingStudent,
+    legacy: [
+      { id: 'matching', month, amountAgorot: 20000, url: 'https://pay.example/matching' },
+      { id: 'different-amount', month, amountAgorot: 15000, url: 'https://pay.example/different-amount' },
+      { id: 'different-month', month: '2026-02', amountAgorot: 20000, url: 'https://pay.example/different-month' },
+    ],
+  }
+  const props = baseProps({
+    rows: [{ ...cleanRow, billingStudent: student }],
+    defaultMessage: 'היו לנו {lessons} שיעורים סה״כ {amount} ש״ח',
+  })
+  const { rerender } = render(createElement(EditableTable, props))
+  fireEvent.click(screen.getByText('Manage payments'))
+  const [matching, differentAmount] = screen.getAllByLabelText('Lessons in 2026-03')
+  expect(matching.value).toBe('1')
+  expect(differentAmount.value).toBe('')
+  expect(screen.getByLabelText('Lessons in 2026-02').value).toBe('')
+  fireEvent.click(screen.getAllByRole('button', { name: /Send in WhatsApp/ })[0])
+  const url = new URL(window.open.mock.calls[0][0])
+  expect(url.searchParams.get('text')).toBe('היו לנו 1 שיעורים סה״כ 200 ש״ח\nhttps://pay.example/matching')
+
+  rerender(createElement(EditableTable, { ...props, sendBlocked: true }))
+  expect(matching.value).toBe('')
+})
+
 describe('EditableTable send guards', () => {
   // Value: protects=no payment link is minted for a row whose amount is not final (unresolved review item), that is probably two students (name_conflicts), or whose table is stale (sendBlocked), and the row mints normally once the block clears; fails_when=any guard in handleSendClick or the WhatsApp-cell branches is dropped, letting a wrong amount or wrong payer reach Grow; why_new=send blocking had no component test; seam=none
   it.each([

@@ -226,9 +226,9 @@ it('keeps historical review open before the first invoice and after a failed ref
 })
 
 it.each([
-  ['', 'Default for Rina Paz, ינואר: ₪100.50 https://pay.example/old'],
-  ['Custom for {first_name}, {month}: ₪{amount}\n[קישור לתשלום]', 'Custom for Rina, ינואר: ₪100.50\nhttps://pay.example/old'],
-])('uses the saved payment template when resending a historical link (%j)', (message, expected) => {
+  ['', null, 'Default for Rina Paz, ינואר: ₪100.50 https://pay.example/old'],
+  ['Custom for {first_name}, {month}: {lessons} lessons, ₪{amount}\n[קישור לתשלום]', '4', 'Custom for Rina, ינואר: 4 lessons, ₪100.50\nhttps://pay.example/old'],
+])('uses the saved payment template when resending a historical link (%j)', (message, lessonCount, expected) => {
   const open = vi.spyOn(window, 'open').mockReturnValue(null)
   const legacy = {
     ...base, id: 'legacy', name: 'Historical Student', aliases: ['Former Name'], remainingAgorot: 50000,
@@ -243,7 +243,14 @@ it.each([
   fireEvent.click(screen.getByRole('button', { name: /notice needs attention/ }))
   const notice = screen.getByText(/old payment link from January 2026/).closest('li')
   fireEvent.click(within(notice).getByRole('button', { name: 'Review' }))
-  fireEvent.click(screen.getByRole('button', { name: /Send in WhatsApp/ }))
+  const send = screen.getByRole('button', { name: /Send in WhatsApp/ })
+  if (lessonCount !== null) {
+    expect(send.disabled).toBe(true)
+    expect(screen.getByLabelText('Lessons in 2026-01').value).toBe('')
+    fireEvent.change(screen.getByLabelText('Lessons in 2026-01'), { target: { value: lessonCount } })
+  }
+  expect(send.disabled).toBe(false)
+  fireEvent.click(send)
   const url = new URL(open.mock.calls[0][0])
   expect(url.pathname).toBe('/972501234567')
   expect(url.searchParams.get('text')).toBe(expected)
