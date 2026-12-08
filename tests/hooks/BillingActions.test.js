@@ -147,6 +147,31 @@ it('treats a request timeout as an uncertain save', async () => {
   expect(screen.getByLabelText('Amount (₪)').disabled).toBe(true)
 })
 
+it('records a checked historical link in one click and retries an uncertain save with the same attestation', async () => {
+  const student = {
+    ...reviewed,
+    legacy: [{ id: 'legacy123', month: '2026-07', amountAgorot: 30000 }],
+  }
+  const billing = {
+    data: { month: '2026-08' }, refresh: vi.fn(),
+    action: vi.fn().mockRejectedValueOnce(new Error('Failed to fetch')).mockResolvedValue({}),
+  }
+  render(createElement(BillingActions, { student, billing, previewCharge: 0, defaultOpen: true }))
+  const review = screen.getByRole('button', { name: 'Record paid / closed status checked in Grow' })
+  fireEvent.click(review)
+  expect(billing.action).toHaveBeenCalledOnce()
+  expect(billing.action).toHaveBeenCalledWith('resolveLegacy', expect.objectContaining({
+    legacyId: 'legacy123', providerClosed: true, evidence: 'Teacher confirmed the historical link is paid or closed in Grow.',
+  }))
+  expect(review.disabled).toBe(true)
+  expect(screen.queryByLabelText('Evidence / reason')).toBeNull()
+  expect(screen.queryByText('Save checked record')).toBeNull()
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry saving' }))
+  expect(billing.action.mock.calls[1]).toEqual(billing.action.mock.calls[0])
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry saving' })).toBeNull())
+})
+
 // Value: protects=the teacher can resend a historical link in WhatsApp for the amount it charges, greeting the payer, without touching the ledger; fails_when=the message quotes another amount or link, a button appears with no phone to send to, or sending records anything; why_new=quick send for historical links; seam=window.open
 it('sends a historical link in WhatsApp with its own amount', () => {
   const open = vi.spyOn(window, 'open').mockImplementation(() => null)
