@@ -183,13 +183,44 @@ it('sends a historical link in WhatsApp with its own amount', () => {
   const { rerender } = render(createElement(BillingActions, { student, billing, previewCharge: 0, contact: { phone: '', payer: 'Rina Paz' } }))
   expect(screen.queryByText('📱 Send in WhatsApp')).toBeNull()
   rerender(createElement(BillingActions, { student, billing, previewCharge: 0, contact: { phone: '050-1234567', payer: 'Rina Paz' } }))
-  fireEvent.click(screen.getByText('📱 Send in WhatsApp'))
+  const send = screen.getByRole('button', { name: /Send in WhatsApp/ })
+  const count = screen.getByLabelText('Lessons in 2026-07')
+  expect(send.disabled).toBe(true)
+  fireEvent.change(count, { target: { value: '2.5' } })
+  expect(send.disabled).toBe(true)
+  fireEvent.change(count, { target: { value: '3' } })
+  fireEvent.click(send)
   const url = new URL(open.mock.calls[0][0])
   expect(url.pathname).toBe('/972501234567')
   const text = url.searchParams.get('text')
   expect(text).toContain('Rina')
+  expect(text).toContain('מספר שיעורים: 3')
   expect(text).toContain('₪300')
   expect(text).not.toMatch(/יתרה/)
   expect(text).toContain('https://pay.grow.link/old')
   expect(billing.action).not.toHaveBeenCalled()
+})
+
+it('requires a lesson count before sending a historical message that uses it', () => {
+  const open = vi.spyOn(window, 'open').mockReturnValue(null)
+  const month = '2026-07'
+  const link = { id: 'old', month, amountAgorot: 88000, url: 'https://pay.grow.link/old' }
+  const student = { ...reviewed, legacy: [link] }
+  const billing = { data: { month: '2026-12' }, action: vi.fn(), refresh: vi.fn() }
+  const contact = {
+    phone: '0501234567',
+    payer: 'שירה כהן',
+    template: 'היו לנו {lessons} שיעורים סה״כ {amount} ש״ח',
+  }
+  render(createElement(BillingActions, { student, billing, previewCharge: 0, contact, defaultOpen: true }))
+
+  const send = screen.getByRole('button', { name: /Send in WhatsApp/ })
+  expect(send.disabled).toBe(true)
+  fireEvent.click(send)
+  expect(open).not.toHaveBeenCalled()
+
+  fireEvent.change(screen.getByLabelText(`Lessons in ${month}`), { target: { value: '4' } })
+  fireEvent.click(send)
+  const url = new URL(open.mock.calls[0][0])
+  expect(url.searchParams.get('text')).toContain('היו לנו 4 שיעורים')
 })
