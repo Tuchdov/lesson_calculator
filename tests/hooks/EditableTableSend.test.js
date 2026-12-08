@@ -56,6 +56,22 @@ beforeEach(() => {
   vi.spyOn(window, 'open').mockImplementation(() => null)
 })
 
+it('uses the student message and historical link details from Manage payments', () => {
+  const student = {
+    ...cleanRow.billingStudent, hold: 'Historical payment link',
+    legacy: [{ id: 'old', month: '2026-02', amountAgorot: 15000, url: 'https://pay.example/old' }],
+  }
+  render(createElement(EditableTable, baseProps({
+    rows: [{ ...cleanRow, billingStudent: student }],
+    defaultMessage: 'Default {link}',
+    customerDetails: { 'Dana Levy': { phone: '050-1234567', message: 'Custom {first_name} {month} ₪{amount}' } },
+  })))
+  fireEvent.click(screen.getByText('Manage payments'))
+  fireEvent.click(screen.getByRole('button', { name: /Send in WhatsApp/ }))
+  const url = new URL(window.open.mock.calls[0][0])
+  expect(url.searchParams.get('text')).toBe('Custom Dana פברואר ₪150\nhttps://pay.example/old')
+})
+
 describe('EditableTable send guards', () => {
   // Value: protects=no payment link is minted for a row whose amount is not final (unresolved review item), that is probably two students (name_conflicts), or whose table is stale (sendBlocked), and the row mints normally once the block clears; fails_when=any guard in handleSendClick or the WhatsApp-cell branches is dropped, letting a wrong amount or wrong payer reach Grow; why_new=send blocking had no component test; seam=none
   it.each([

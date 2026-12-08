@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { formatMoney, formatShekels, toAgorot, normalizeAlias } from '../lib/billing.js'
-import { buildReminderMessage, buildWhatsAppUrl } from '../lib/whatsapp.js'
-import { COPY, LINK_RESEND_TEMPLATE } from '../lib/copy.js'
+import { buildPaymentMessage, buildWhatsAppUrl } from '../lib/whatsapp.js'
+import { COPY } from '../lib/copy.js'
 import styles from './BillingActions.module.css'
 
 /**
@@ -11,7 +11,7 @@ import styles from './BillingActions.module.css'
  * reports, holds and links after checking them in Grow.
  * @param {object} props student (billing view), billing (useBilling plus
  *   prepare), previewCharge (agorot the table shows now), defaultOpen
- *   (start expanded) and contact ({phone, payer}, to send a historical link
+ *   (start expanded) and contact ({phone, payer, template}, to send a historical link
  *   in WhatsApp).
  * @returns {import('react').ReactNode} The collapsible actions.
  */
@@ -81,11 +81,9 @@ export function BillingActions({ student, billing, previewCharge, defaultOpen = 
       await billing.refresh()
     } finally { setBusy(false) }
   }
-  // A historical link charges what it was made for, so the message quotes
-  // that amount as the link's, not as the balance. Sending it doesn't clear
-  // the hold; that waits for Grow.
+  // Historical links store their own amount and month, but no lesson count.
   const sendLegacy = link => {
-    const message = buildReminderMessage(contact.payer, formatShekels(link.amountAgorot), link.url, LINK_RESEND_TEMPLATE)
+    const message = buildPaymentMessage(contact.payer, formatShekels(link.amountAgorot), link.month, contact.template, undefined, link.url)
     window.open(buildWhatsAppUrl(contact.phone, message), '_blank', 'noopener')
   }
   return (

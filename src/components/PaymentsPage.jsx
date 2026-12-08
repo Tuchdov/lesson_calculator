@@ -3,7 +3,7 @@ import { COPY } from '../lib/copy.js'
 import { attentionCount, formatMoney, formatShekels, monthLabel, NEEDS_ACTION, previousMonth, summarizePayments, toAgorot } from '../lib/billing.js'
 import { MARK_PAID_EVIDENCE, invoiceTemplateFor, linkInputs, usableBillingLink } from '../lib/payments.js'
 import { detailsFor, payerName, lessonStudentName } from '../lib/rowPricing.js'
-import { buildReminderMessage, buildWhatsAppUrl, validateIsraeliPhone } from '../lib/whatsapp.js'
+import { buildReminderMessage, buildWhatsAppUrl, paymentMessageTemplateFor, validateIsraeliPhone } from '../lib/whatsapp.js'
 import { AttentionPanel } from './AttentionPanel.jsx'
 import { BillingActions } from './BillingActions.jsx'
 import { StatusChip } from './StatusChip.jsx'
@@ -60,10 +60,10 @@ function inFilter(filter, status) {
  * billing ledger alone (no Calculate). Each row offers one next step: remind,
  * mark paid, review, or add a phone; the step opens inline under the row.
  * @param {object} props billing (useBilling for `month`), month, onMonthChange,
- *   customerDetails, onCustomerDetailChange and onNavigate.
+ *   customerDetails, onCustomerDetailChange, onNavigate, defaultMessage and defaultInvoiceDescription.
  * @returns {import('react').ReactNode} The Payments page.
  */
-export function PaymentsPage({ billing, month, onMonthChange, customerDetails, onCustomerDetailChange, onNavigate, defaultInvoiceDescription }) {
+export function PaymentsPage({ billing, month, onMonthChange, customerDetails, onCustomerDetailChange, onNavigate, defaultMessage, defaultInvoiceDescription }) {
   const [filter, setFilter] = useState('action')
   const [sort, setSort] = useState({ key: 'status', dir: 'ascending' })
   const [open, setOpen] = useState(null)
@@ -213,6 +213,7 @@ export function PaymentsPage({ billing, month, onMonthChange, customerDetails, o
                       row={row}
                       billing={freshBilling}
                       paused={paused}
+                      defaultMessage={defaultMessage}
                       defaultInvoiceDescription={defaultInvoiceDescription}
                       details={detailsFor(customerDetails, studentRow(row.student))}
                       onCustomerDetailChange={onCustomerDetailChange}
@@ -273,10 +274,10 @@ function SortHeader({ label, id, sort, onSort, className }) {
  * fallback, add phone, payment actions or history).
  * @param {object} props row ({student, status, detail}), billing,
  *   paused, details, onCustomerDetailChange, open (panel mode or null),
- *   onOpen, onClose and onRecorded.
+ *   onOpen, onClose, onRecorded, defaultMessage and defaultInvoiceDescription.
  * @returns {import('react').ReactNode} The row and its panel.
  */
-function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, open, onOpen, onClose, onRecorded, defaultInvoiceDescription }) {
+function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, open, onOpen, onClose, onRecorded, defaultMessage, defaultInvoiceDescription }) {
   const { student, status, detail } = row
   const panelRef = useRef(null)
   const panelId = `panel-${student.id}`
@@ -338,7 +339,9 @@ function PaymentRow({ row, billing, paused, details, onCustomerDetailChange, ope
               {open === 'pay' && <MarkPaidForm student={student} billing={billing} paused={paused} onDone={onClose} onRecorded={onRecorded} onMore={() => onOpen(student.id, 'review')} />}
               {open === 'remind' && <RemindFallback key={message} message={message} onClose={onClose} paused={stale || paused} />}
               {open === 'phone' && <PhoneForm student={student} onSave={onCustomerDetailChange} onDone={onClose} />}
-              {open === 'review' && <BillingActions student={student} billing={billing} previewCharge={student.currentAgorot} defaultOpen contact={{ phone: details.phone, payer: name }} />}
+              {open === 'review' && <BillingActions student={student} billing={billing} previewCharge={student.currentAgorot} defaultOpen contact={{
+                phone: details.phone, payer: name, template: paymentMessageTemplateFor(details, defaultMessage),
+              }} />}
               {open === 'history' && <History student={student} onMore={() => onOpen(student.id, 'review')} />}
             </div>
           </td>

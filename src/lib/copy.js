@@ -101,6 +101,3 @@ export const COPY = {
 
 /** WhatsApp reminder for a balance; {link} is removed when there is no link. */
 export const REMINDER_TEMPLATE = 'היי {first_name} :)\nתזכורת קטנה: נשארה יתרה של ₪{amount} לתשלום על שיעורי הפיתוח קול.\n{link}\nתודה!'
-
-/** WhatsApp message resending a historical Grow link, for the amount that link charges. */
-export const LINK_RESEND_TEMPLATE = 'היי {first_name} :)\nמצורף קישור לתשלום על סך ₪{amount} עבור שיעורי הפיתוח קול.\n{link}\nתודה!'
