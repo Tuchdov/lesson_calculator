@@ -4,11 +4,11 @@ import { expect, it, vi } from 'vitest'
 import { BillingActions } from '../../src/components/BillingActions.jsx'
 
 it.each([
-  ['recordManual', 'Mark paid', 50000],
-  ['openingBalance', 'Record reviewed opening balance', 0],
-  ['adjustInvoice', 'Adjust saved charge', 30000],
-  ['closeRequest', 'Record closure checked in Grow', undefined],
-  ['reversePayment', 'Correct a payment', 10000],
+  ['recordManual', 'סימון כשולם', 50000],
+  ['openingBalance', 'תיעוד יתרת פתיחה שנבדקה', 0],
+  ['adjustInvoice', 'עדכון החיוב השמור', 30000],
+  ['closeRequest', 'תיעוד סגירה שנבדקה ב-Grow', undefined],
+  ['reversePayment', 'תיקון תשלום', 10000],
 ])('%s submits the revision reviewed when the form opened', async (action, button, amountAgorot) => {
   const student = {
     id: 'student123', revision: 2, remainingAgorot: 50000, hold: null, legacy: [], pending: [],
@@ -19,19 +19,19 @@ it.each([
   const billing = { data: { month: '2026-08' }, action: vi.fn().mockResolvedValue({}), refresh: vi.fn() }
   const { rerender } = render(createElement(BillingActions, { student, billing, previewCharge: 30000 }))
   fireEvent.click(screen.getByText(button))
-  fireEvent.change(screen.getByLabelText('Evidence / reason'), { target: { value: 'Verified against bank records' } })
+  fireEvent.change(screen.getByLabelText('ראיה / סיבה'), { target: { value: 'Verified against bank records' } })
 
   // Returning from the bank/Grow tab refreshes the ledger while the form stays open.
   rerender(createElement(BillingActions, { student: { ...student, revision: 3, remainingAgorot: 10000 }, billing, previewCharge: 10000 }))
-  fireEvent.click(screen.getByText('Save checked record'))
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
   await waitFor(() => expect(billing.action).toHaveBeenCalledOnce())
   expect(billing.action).toHaveBeenCalledWith(action, expect.objectContaining({ studentId: student.id, revision: 2, evidence: 'Verified against bank records' }))
   if (amountAgorot !== undefined) expect(billing.action.mock.calls[0][1][action === 'adjustInvoice' ? 'chargeAgorot' : 'amountAgorot']).toBe(amountAgorot)
 
-  await waitFor(() => expect(screen.queryByText('Save checked record')).toBeNull())
+  await waitFor(() => expect(screen.queryByText('שמירת הרשומה שנבדקה')).toBeNull())
   fireEvent.click(screen.getByText(button))
-  fireEvent.change(screen.getByLabelText('Evidence / reason'), { target: { value: 'Reviewed refreshed bank records' } })
-  fireEvent.click(screen.getByText('Save checked record'))
+  fireEvent.change(screen.getByLabelText('ראיה / סיבה'), { target: { value: 'Reviewed refreshed bank records' } })
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
   await waitFor(() => expect(billing.action).toHaveBeenCalledTimes(2))
   expect(billing.action.mock.calls[1][1].revision).toBe(3)
 })
@@ -41,19 +41,19 @@ const reviewed = {
 }
 function openManual(billing, student = reviewed) {
   const view = render(createElement(BillingActions, { student, billing, previewCharge: 0 }))
-  fireEvent.click(screen.getByText('Mark paid'))
-  fireEvent.change(screen.getByLabelText('Evidence / reason'), { target: { value: 'Verified against bank records' } })
+  fireEvent.click(screen.getByText('סימון כשולם'))
+  fireEvent.change(screen.getByLabelText('ראיה / סיבה'), { target: { value: 'Verified against bank records' } })
   return view
 }
 
 it('keeps a save with an unknown outcome fixed, so a retry replays the same action', async () => {
   const billing = { data: { month: '2026-08' }, action: vi.fn().mockRejectedValueOnce(new Error('Failed to fetch')).mockResolvedValue({}), refresh: vi.fn() }
   openManual(billing)
-  fireEvent.click(screen.getByText('Save checked record'))
-  await screen.findByText(/may already be recorded/)
-  expect(screen.getByLabelText('Amount (₪)').disabled).toBe(true)
-  expect(screen.getByLabelText('Evidence / reason').disabled).toBe(true)
-  fireEvent.click(screen.getByText('Save checked record'))
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
+  await screen.findByText(/ייתכן שהשמירה כבר נרשמה/)
+  expect(screen.getByLabelText('סכום (₪)').disabled).toBe(true)
+  expect(screen.getByLabelText('ראיה / סיבה').disabled).toBe(true)
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
   await waitFor(() => expect(billing.action).toHaveBeenCalledTimes(2))
   expect(billing.action.mock.calls[1][1]).toEqual(billing.action.mock.calls[0][1])
 })
@@ -61,14 +61,14 @@ it('keeps a save with an unknown outcome fixed, so a retry replays the same acti
 it('reopens a refused form with a new action and the refreshed balance', async () => {
   const billing = { data: { month: '2026-08' }, action: vi.fn().mockRejectedValueOnce(Object.assign(new Error('Billing changed.'), { status: 409 })).mockResolvedValue({}), refresh: vi.fn() }
   const { rerender } = openManual(billing)
-  fireEvent.click(screen.getByText('Save checked record'))
-  await screen.findByText(/reopen with them/)
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
+  await screen.findByText(/לפתוח מחדש לפיהן/)
   rerender(createElement(BillingActions, { student: { ...reviewed, revision: 3, remainingAgorot: 20000 }, billing, previewCharge: 0 }))
-  fireEvent.click(screen.getByText(/reopen with them/))
-  expect(screen.getByLabelText('Amount (₪)').value).toBe('200.00')
-  expect(screen.getByLabelText('Evidence / reason').value).toBe('')
-  fireEvent.change(screen.getByLabelText('Evidence / reason'), { target: { value: 'Rechecked bank records' } })
-  fireEvent.click(screen.getByText('Save checked record'))
+  fireEvent.click(screen.getByText(/לפתוח מחדש לפיהן/))
+  expect(screen.getByLabelText('סכום (₪)').value).toBe('200.00')
+  expect(screen.getByLabelText('ראיה / סיבה').value).toBe('')
+  fireEvent.change(screen.getByLabelText('ראיה / סיבה'), { target: { value: 'Rechecked bank records' } })
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
   await waitFor(() => expect(billing.action).toHaveBeenCalledTimes(2))
   const [first, second] = billing.action.mock.calls.map(call => call[1])
   expect(second.actionId).not.toBe(first.actionId)
@@ -78,37 +78,37 @@ it('reopens a refused form with a new action and the refreshed balance', async (
 it('a save that never left the browser stays editable', async () => {
   const billing = { data: { month: '2026-08' }, action: vi.fn().mockRejectedValueOnce(Object.assign(new Error('The account or month changed. Open the action again.'), { notSent: true })), refresh: vi.fn() }
   openManual(billing)
-  fireEvent.click(screen.getByText('Save checked record'))
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
   await screen.findByText(/account or month changed/)
-  expect(screen.getByLabelText('Amount (₪)').disabled).toBe(false)
-  expect(screen.queryByText(/may already be recorded/)).toBeNull()
+  expect(screen.getByLabelText('סכום (₪)').disabled).toBe(false)
+  expect(screen.queryByText(/ייתכן שהשמירה כבר נרשמה/)).toBeNull()
 })
 
 it('an amount refused in the browser stays editable', async () => {
   const billing = { data: { month: '2026-08' }, action: vi.fn().mockResolvedValue({}), refresh: vi.fn() }
   openManual(billing)
-  fireEvent.change(screen.getByLabelText('Amount (₪)'), { target: { value: '5000000' } })
-  fireEvent.click(screen.getByText('Save checked record'))
+  fireEvent.change(screen.getByLabelText('סכום (₪)'), { target: { value: '5000000' } })
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
   await screen.findByText(/Amount is too large/)
   expect(billing.action).not.toHaveBeenCalled()
-  expect(screen.getByLabelText('Amount (₪)').disabled).toBe(false)
-  expect(screen.queryByText(/may already be recorded/)).toBeNull()
+  expect(screen.getByLabelText('סכום (₪)').disabled).toBe(false)
+  expect(screen.queryByText(/ייתכן שהשמירה כבר נרשמה/)).toBeNull()
 })
 
 it('cancelling a possibly applied save asks first while the records can\'t be refreshed', async () => {
   const billing = { data: { month: '2026-08' }, action: vi.fn().mockRejectedValueOnce(new Error('Failed to fetch')), refresh: vi.fn() }
   const { rerender } = openManual(billing)
-  fireEvent.click(screen.getByText('Save checked record'))
-  await screen.findByText(/may already be recorded/)
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
+  await screen.findByText(/ייתכן שהשמירה כבר נרשמה/)
   const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
   rerender(createElement(BillingActions, { student: reviewed, billing: { ...billing, error: 'offline' }, previewCharge: 0 }))
-  fireEvent.click(screen.getByText('Cancel'))
+  fireEvent.click(screen.getByText('ביטול'))
   expect(confirm).toHaveBeenCalledOnce()
-  expect(screen.getByText('Save checked record')).toBeTruthy()
+  expect(screen.getByText('שמירת הרשומה שנבדקה')).toBeTruthy()
   rerender(createElement(BillingActions, { student: reviewed, billing, previewCharge: 0 }))
-  fireEvent.click(screen.getByText('Cancel'))
+  fireEvent.click(screen.getByText('ביטול'))
   expect(confirm).toHaveBeenCalledOnce()
-  expect(screen.queryByText('Save checked record')).toBeNull()
+  expect(screen.queryByText('שמירת הרשומה שנבדקה')).toBeNull()
   confirm.mockRestore()
 })
 
@@ -124,14 +124,14 @@ it.each([
       .mockResolvedValue({}),
   }
   openManual(billing)
-  fireEvent.click(screen.getByText('Save checked record'))
-  await screen.findByText(/may already be recorded/)
-  fireEvent.click(screen.getByText('Save checked record'))
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
+  await screen.findByText(/ייתכן שהשמירה כבר נרשמה/)
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
   await screen.findByText(/Retry failed/)
-  expect(screen.getByLabelText('Amount (₪)').disabled).toBe(true)
-  expect(screen.getByLabelText('Evidence / reason').disabled).toBe(true)
-  expect(screen.queryByText(/reopen with them/)).toBeNull()
-  fireEvent.click(screen.getByText('Save checked record'))
+  expect(screen.getByLabelText('סכום (₪)').disabled).toBe(true)
+  expect(screen.getByLabelText('ראיה / סיבה').disabled).toBe(true)
+  expect(screen.queryByText(/לפתוח מחדש לפיהן/)).toBeNull()
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
   await waitFor(() => expect(billing.action).toHaveBeenCalledTimes(3))
   expect(billing.action.mock.calls[2][1]).toEqual(billing.action.mock.calls[0][1])
 })
@@ -142,9 +142,9 @@ it('treats a request timeout as an uncertain save', async () => {
     action: vi.fn().mockRejectedValue(Object.assign(new Error('Request timed out'), { status: 408 })),
   }
   openManual(billing)
-  fireEvent.click(screen.getByText('Save checked record'))
-  await screen.findByText(/may already be recorded/)
-  expect(screen.getByLabelText('Amount (₪)').disabled).toBe(true)
+  fireEvent.click(screen.getByText('שמירת הרשומה שנבדקה'))
+  await screen.findByText(/ייתכן שהשמירה כבר נרשמה/)
+  expect(screen.getByLabelText('סכום (₪)').disabled).toBe(true)
 })
 
 it('records a checked historical link in one click and retries an uncertain save with the same attestation', async () => {
@@ -157,19 +157,19 @@ it('records a checked historical link in one click and retries an uncertain save
     action: vi.fn().mockRejectedValueOnce(new Error('Failed to fetch')).mockResolvedValue({}),
   }
   render(createElement(BillingActions, { student, billing, previewCharge: 0, defaultOpen: true }))
-  const review = screen.getByRole('button', { name: 'Record paid / closed status checked in Grow' })
+  const review = screen.getByRole('button', { name: 'נבדק ב-Grow: שולם / נסגר' })
   fireEvent.click(review)
   expect(billing.action).toHaveBeenCalledOnce()
   expect(billing.action).toHaveBeenCalledWith('resolveLegacy', expect.objectContaining({
     legacyId: 'legacy123', providerClosed: true, evidence: 'Teacher confirmed the historical link is paid or closed in Grow.',
   }))
   expect(review.disabled).toBe(true)
-  expect(screen.queryByLabelText('Evidence / reason')).toBeNull()
-  expect(screen.queryByText('Save checked record')).toBeNull()
+  expect(screen.queryByLabelText('ראיה / סיבה')).toBeNull()
+  expect(screen.queryByText('שמירת הרשומה שנבדקה')).toBeNull()
 
-  fireEvent.click(await screen.findByRole('button', { name: 'Retry saving' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'ניסיון שמירה נוסף' }))
   expect(billing.action.mock.calls[1]).toEqual(billing.action.mock.calls[0])
-  await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry saving' })).toBeNull())
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'ניסיון שמירה נוסף' })).toBeNull())
 })
 
 // Value: protects=the teacher can resend a historical link in WhatsApp for the amount it charges, greeting the payer, without touching the ledger; fails_when=the message quotes another amount or link, a button appears with no phone to send to, or sending records anything; why_new=quick send for historical links; seam=window.open
@@ -183,8 +183,8 @@ it('sends a historical link in WhatsApp with its own amount', () => {
   const { rerender } = render(createElement(BillingActions, { student, billing, previewCharge: 0, contact: { phone: '', payer: 'Rina Paz' } }))
   expect(screen.queryByText('📱 Send in WhatsApp')).toBeNull()
   rerender(createElement(BillingActions, { student, billing, previewCharge: 0, contact: { phone: '050-1234567', payer: 'Rina Paz' } }))
-  const send = screen.getByRole('button', { name: /Send in WhatsApp/ })
-  const count = screen.getByLabelText('Lessons in 2026-07')
+  const send = screen.getByRole('button', { name: /שליחה בוואטסאפ/ })
+  const count = screen.getByLabelText('שיעורים ב-2026-07')
   expect(send.disabled).toBe(true)
   fireEvent.change(count, { target: { value: '2.5' } })
   expect(send.disabled).toBe(true)
@@ -214,12 +214,12 @@ it('requires a lesson count before sending a historical message that uses it', (
   }
   render(createElement(BillingActions, { student, billing, previewCharge: 0, contact, defaultOpen: true }))
 
-  const send = screen.getByRole('button', { name: /Send in WhatsApp/ })
+  const send = screen.getByRole('button', { name: /שליחה בוואטסאפ/ })
   expect(send.disabled).toBe(true)
   fireEvent.click(send)
   expect(open).not.toHaveBeenCalled()
 
-  fireEvent.change(screen.getByLabelText(`Lessons in ${month}`), { target: { value: '4' } })
+  fireEvent.change(screen.getByLabelText(`שיעורים ב-${month}`), { target: { value: '4' } })
   fireEvent.click(send)
   const url = new URL(open.mock.calls[0][0])
   expect(url.searchParams.get('text')).toContain('היו לנו 4 שיעורים')
