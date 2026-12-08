@@ -75,6 +75,7 @@ as JSON.
 | `MAKE_OPERATIONS_WEBHOOK_URL` | Approval workflow described below |
 | `PAYMENT_JOBS_SECRET` | Authenticates scheduled worker calls |
 | `GROW_APPROVAL_REPLAY_SAFE` | Defaults false; only set true after testing repeated approval behavior |
+| `GROW_AUTO_CONFIRM` | Defaults false; when true, reported payments that Grow's payment link record shows paid in full are confirmed without the teacher (see below) |
 
 Do not prefix server secrets with `VITE_`. Browser billing requests use authenticated
 same-origin endpoints. Database version and merchant/environment mismatches stop
@@ -200,10 +201,36 @@ choice revisions and invoice batch acknowledgements. Older receipts have no reco
 their existing links and owner decisions are preserved. Unmatched older receipts
 require authenticated redelivery before they can be associated with a request.
 
-Until a supported verification mechanism is established, reports appear as
-pending. The teacher checks the transaction ID, paid amount and final status in
-Grow, then uses **Manage payments → Confirm after checking Grow** and records
-evidence. Confirmation posts the transaction once, allocates against the original
+With `GROW_AUTO_CONFIRM=true`, each authenticated report is checked against
+Grow as soon as it arrives. The app sends the operations webhook
+`{"version":1,"action":"lookup","jobId":"…","data":{"paymentLinkProcessId":"…","paymentLinkProcessToken":"…"}}`,
+taking the process token from the ledger, not the report. The scenario routes
+`lookup` to Grow's **Get Payment Link Info** and replies
+`{"version":1,"action":"lookup","jobId":"<trigger.jobId>","link":<module data>}` only
+when Grow returns status 1. The report is confirmed with recorded evidence when
+the link's own record has that transaction ID with status code 2, the reported
+sum, a single regular payment, and the request is ready for exactly that amount.
+Grow lists a payment there before it is approved. Anything else stays pending,
+and a failed lookup is retried twice before it does.
+
+Each `/api/payment-jobs` run also sweeps up to ten ready links, least recently
+checked first, for about eight seconds, before running the jobs. A paid
+transaction Grow lists on a link with its transaction token is recorded as a
+report from Grow's own data, or matched to the notification's report, and
+confirmed by the same rule. This finds payments whose notification never
+arrived and confirms reports left pending before the flag was enabled; an
+expired replay payload is refreshed from Grow so approval can run. A
+transaction the teacher dismissed or already confirmed is never posted again,
+and a late notification of a confirmed transaction is settled without a hold.
+Partial, mismatched or non-ILS payments become pending reports for the teacher.
+Each link is stamped before its lookup, so one failing link moves behind the
+others; two failures in a row end the sweep until the next run, and a failed
+sweep never stops the jobs. Billing requires migration 012; run it before
+deploying (settings keep working without it).
+
+Pending reports need the teacher. They check the transaction ID, paid amount
+and final status in Grow, then use **Manage payments → Confirm after checking
+Grow** and record evidence. Confirmation posts the transaction once, allocates against the original
 invoices, and queues approval. Unsupported currencies/installments/statuses stay
 in review. An authenticated report arriving before the creation result is
 quarantined until the process ID maps to one request. If the process remains
