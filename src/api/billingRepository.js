@@ -547,6 +547,20 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
    */
   async function confirmEvent(owner, input) {
     monthKey(input.month)
+    await postEvent(owner, input)
+    return getBilling(owner, monthKey(input.month))
+  }
+
+  /**
+   * Posts a reported Grow payment once, with the evidence it was checked by:
+   * the teacher's, or an automatic Grow lookup's.
+   * @param {string} owner The teacher.
+   * @param {object} input eventId, evidence and requireReady: only post while
+   *   the request is still ready for exactly the reported amount, as an
+   *   automatic check found it.
+   * @returns {Promise<void>}
+   */
+  async function postEvent(owner, input) {
     const evidence = requireEvidence(input.evidence)
     await transaction(db, async tx => {
       const event = await one(tx, `SELECT e.*,r.owner_id,r.student_id,r.amount_agorot AS requested_amount FROM payment_events e JOIN payment_requests r ON r.id=e.request_id
@@ -555,6 +569,13 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       if (event.state === 'dismissed') fail('This report has been dismissed. Refresh Billing before continuing.')
       if (event.state === 'confirmed') return
       if (event.status_code !== '2' || !event.supported) fail('This event is not a supported single-payment ILS paid report. Reconcile it in Grow.')
+      if (input.requireReady) {
+        const request = await one(tx, 'SELECT state,holds_slot FROM payment_requests WHERE id=?', [event.request_id])
+        if (request.state !== 'ready' || !request.holds_slot || event.requested_amount !== event.amount_agorot) fail('The payment request changed before automatic confirmation.')
+        // However the transaction was reformatted, a dismissal of it stands until the teacher confirms it.
+        if (await one(tx, `SELECT id FROM payment_events WHERE provider=? AND environment=? AND merchant=? AND process_id=? AND transaction_id=? AND state='dismissed' LIMIT 1`,
+          [event.provider, event.environment, event.merchant, event.process_id, event.transaction_id])) fail('The teacher dismissed this transaction. Confirm it manually if it is a real payment.')
+      }
       const identity = financialIdentity(event.transaction_id)
       let payment = await one(tx, "SELECT * FROM payments WHERE owner_id=? AND source='grow' AND identity=?", [owner, identity])
       if (payment && (payment.amount_agorot !== event.amount_agorot || payment.request_id !== event.request_id)) fail('Conflicting reports for the same transaction. Review in Grow.')
@@ -582,7 +603,6 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
       await scheduleResolvedPayloads(tx, now())
       await refreshHold(tx, event.student_id)
     })
-    return getBilling(owner, monthKey(input.month))
   }
 
   /**
@@ -933,5 +953,5 @@ export function createBillingRepository(db, { environment, merchant, mode = 'sha
     })
     return getBilling(owner, input.month)
   }
-  return { getBilling, saveMonth, claimRequest, completeRequest, deferRequest, unknownRequest, recordManual, confirmEvent, resolveEvent, resolveApproval, closeRequest, reversePayment, adjustInvoice, addAlias, removeAlias, openingBalance, importLegacy, resolveLegacy, getRequest }
+  return { getBilling, saveMonth, claimRequest, completeRequest, deferRequest, unknownRequest, recordManual, confirmEvent, postEvent, resolveEvent, resolveApproval, closeRequest, reversePayment, adjustInvoice, addAlias, removeAlias, openingBalance, importLegacy, resolveLegacy, getRequest }
 }

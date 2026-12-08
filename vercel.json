@@ -4,6 +4,9 @@
       "maxDuration": 60
     },
     "api/payment-jobs.js": {
+      "maxDuration": 45
+    },
+    "api/grow-notify.js": {
       "maxDuration": 30
     }
   }

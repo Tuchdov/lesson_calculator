@@ -14,17 +14,21 @@ export function config() {
     mode: env.BILLING_MODE || 'shadow', environment: env.GROW_ENVIRONMENT, merchant: env.GROW_MERCHANT_ID,
     payloadKey: env.PAYMENT_PAYLOAD_KEY, operationsUrl: env.MAKE_OPERATIONS_WEBHOOK_URL, apiKey: env.MAKE_API_KEY,
     webhookUrl: env.MAKE_WEBHOOK_URL, linkSecret: env.PAY_LINK_SECRET, approvalReplaySafe: env.GROW_APPROVAL_REPLAY_SAFE === 'true',
+    autoConfirm: env.GROW_AUTO_CONFIRM === 'true',
   }
 }
-// The minimum schema this code needs (db/migrations).
-const REQUIRED_SCHEMA = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+// The minimum schema this code needs (db/migrations). Settings never touch
+// the Grow link checks, so they keep working until 012 is applied.
+const SETTINGS_SCHEMA = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+const REQUIRED_SCHEMA = [...SETTINGS_SCHEMA, 12]
 
 /**
  * The database, once its migrations support this code. Settings need only this;
  * billing also needs runtime()'s environment check.
+ * @param {number[]} required The migration versions the caller needs.
  * @returns {Promise<object>} The libSQL client.
  */
-async function migratedDatabase() {
+async function migratedDatabase(required) {
   // One client per database URL, reused across requests in a warm function.
   if (databaseUrl !== process.env.TURSO_DATABASE_URL) {
     database = createDatabase({ url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN })
@@ -39,7 +43,7 @@ async function migratedDatabase() {
     }
     throw new ServiceError(503, 'The billing database is temporarily unavailable. Try again.', { retryable: true })
   }
-  if (!REQUIRED_SCHEMA.every(version => versions.has(version))) throw new ServiceError(503, 'Unsupported billing database version. Run the billing database migrations.')
+  if (!required.every(version => versions.has(version))) throw new ServiceError(503, 'Unsupported billing database version. Run the billing database migrations.')
   return database
 }
 
@@ -49,11 +53,11 @@ async function migratedDatabase() {
  * @returns {Promise<{settings: object}>} The settings repository.
  */
 export async function storageRuntime() {
-  return { settings: createSettingsRepository(await migratedDatabase()) }
+  return { settings: createSettingsRepository(await migratedDatabase(SETTINGS_SCHEMA)) }
 }
 
 export async function runtime() {
-  await migratedDatabase()
+  await migratedDatabase(REQUIRED_SCHEMA)
   const options = config()
   let control
   try {
@@ -62,7 +66,8 @@ export async function runtime() {
     throw new ServiceError(503, 'The billing database is temporarily unavailable. Try again.', { retryable: true })
   }
   if (control?.environment !== options.environment || control?.merchant !== options.merchant) throw new ServiceError(503, 'Billing database belongs to another environment/merchant or has not been configured.')
-  return { repository: createBillingRepository(database, options), events: createPaymentEvents(database, options), options }
+  const repository = createBillingRepository(database, options)
+  return { repository, events: createPaymentEvents(database, { ...options, postEvent: repository.postEvent }), options }
 }
 
 export function publicLinkOrigin(linkSecret) {

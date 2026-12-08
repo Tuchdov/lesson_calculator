@@ -21,7 +21,8 @@ async function setup(t, overrides = {}) {
   t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
   await migrate(db, await readMigrations())
   await db.execute("UPDATE billing_control SET mode='normal',signed_off_at=CURRENT_TIMESTAMP")
-  return { directory, db, repo: createBillingRepository(db, { ...options, ...overrides }), events: createPaymentEvents(db, { ...options, ...overrides }) }
+  const repo = createBillingRepository(db, { ...options, ...overrides })
+  return { directory, db, repo, events: createPaymentEvents(db, { ...options, postEvent: repo.postEvent, ...overrides }) }
 }
 async function save(repo, month = '2026-08', amount = 30000, student = 'Alice Smith') {
   const billing = await repo.saveMonth(owner, { month, entries: [{ student, chargeAgorot: amount, version: null }] })
@@ -450,6 +451,345 @@ test('approval replays encrypted payload, purges only after success, and retains
   clock += 86_400_001
   await events.runJobs()
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM integration_payloads WHERE ciphertext IS NOT NULL')).n, 0)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 1)
+})
+
+function growLink(transactions) {
+  return { paymentLinkProcessId: result.processId, paymentLinkProcessToken: result.processToken, paymentLinkType: '2',
+    paymentLinkTransactions: [{ processId: '38702571', transactions }] }
+}
+function growPayment(overrides = {}) {
+  return { status: 'שולם', statusCode: '2', paymentType: '2', sum: '300', allPaymentsNum: '1', paymentDate: '01/08/26',
+    transactionId: 'transaction123', transactionToken: 'txn-secret', paymentLinkProcessId: result.processId, ...overrides }
+}
+function lookupProvider(calls, link, { approve = true } = {}) {
+  return {
+    autoConfirm: true, operationsUrl: 'https://make.example/operations',
+    fetchImpl: async (_url, request) => {
+      const body = JSON.parse(request.body)
+      calls.push(body)
+      if (body.action === 'lookup') return { ok: true, json: async () => ({ version: 1, action: 'lookup', jobId: body.jobId, link: typeof link === 'function' ? link(body) : link }) }
+      return { ok: true, json: async () => ({ version: 1, action: 'approve', jobId: body.jobId, approved: approve }) }
+    },
+  }
+}
+
+test('a payment Grow shows paid on the request\'s own link is confirmed and approved automatically', async t => {
+  const calls = []
+  const { repo, events, db } = await setup(t, lookupProvider(calls, growLink([growPayment()])))
+  const s = await save(repo)
+  await ready(repo, s)
+  // A forged token in the report is never used for the lookup.
+  await events.receive(notification({ paymentLinkProcessToken: 'forged-token' }), { authenticated: true })
+  await events.runJobs()
+  assert.deepEqual(calls[0].data, { paymentLinkProcessId: result.processId, paymentLinkProcessToken: result.processToken })
+  const payment = await one(db, 'SELECT * FROM payments')
+  assert.equal(payment.amount_agorot, 30000)
+  assert.match(payment.evidence, /Verified automatically in Grow.*transaction123/)
+  assert.equal((await one(db, 'SELECT state FROM payment_events')).state, 'confirmed')
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='verify'")).state, 'done')
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='approve'")).state, 'done')
+  assert.deepEqual(calls.map(call => call.action), ['lookup', 'approve'])
+  const paid = (await repo.getBilling(owner, '2026-08')).students[0]
+  assert.equal(paid.remainingAgorot, 0)
+  assert.equal(paid.hold, null)
+})
+
+test('reports Grow does not show as fully paid on the link stay for the teacher', async t => {
+  const cases = [
+    ['no transaction yet', []],
+    ['another transaction', [growPayment({ transactionId: 'other' })]],
+    ['not paid', [growPayment({ statusCode: '3' })]],
+    ['a different sum', [growPayment({ sum: '200' })]],
+    ['installments', [growPayment({ allPaymentsNum: '3' })]],
+  ]
+  for (const [name, transactions] of cases) {
+    const calls = []
+    const { repo, events, db } = await setup(t, lookupProvider(calls, growLink(transactions)))
+    const s = await save(repo)
+    await ready(repo, s)
+    await events.receive(notification(), { authenticated: true })
+    await events.runJobs()
+    assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0, name)
+    const job = await one(db, "SELECT state,error FROM integration_jobs WHERE operation='verify'")
+    assert.equal(job.state, 'needs_review', name)
+    assert.match(job.error, /Grow does not show this payment/, name)
+    assert.equal((await repo.getBilling(owner, '2026-08')).students[0].pending.length, 1, name)
+  }
+})
+
+test('a report for a different amount than requested is not looked up or confirmed', async t => {
+  const calls = []
+  const { repo, events, db } = await setup(t, lookupProvider(calls, growLink([growPayment({ sum: '200' })])))
+  const s = await save(repo)
+  await ready(repo, s)
+  await events.receive(notification({ sum: '200' }), { authenticated: true })
+  await events.runJobs()
+  assert.equal(calls.length, 0)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='verify'")).state, 'needs_review')
+})
+
+test('a failed Grow lookup is retried, then left for the teacher; without the flag nothing is looked up', async t => {
+  let clock = Date.now()
+  let calls = 0
+  const { repo, events, db } = await setup(t, { now: () => clock, autoConfirm: true, operationsUrl: 'https://make.example/operations', fetchImpl: async () => { calls++; throw new Error('timeout') } })
+  const s = await save(repo)
+  await ready(repo, s)
+  await events.receive(notification(), { authenticated: true })
+  for (let run = 0; run < 3; run++) {
+    await events.runJobs()
+    clock += 60 * 60_000
+  }
+  assert.equal(calls, 3)
+  const job = await one(db, "SELECT state,error FROM integration_jobs WHERE operation='verify'")
+  assert.equal(job.state, 'needs_review')
+  assert.match(job.error, /Grow lookup failed/)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
+
+  const lookups = []
+  const off = await setup(t, { ...lookupProvider(lookups, growLink([growPayment()])), autoConfirm: false })
+  await ready(off.repo, await save(off.repo))
+  await off.events.receive(notification(), { authenticated: true })
+  await off.events.runJobs()
+  assert.equal(lookups.length, 0)
+  assert.equal((await one(off.db, "SELECT state FROM integration_jobs WHERE operation='verify'")).state, 'needs_review')
+})
+
+test('the daily sweep finds a paid link whose notification never arrived, confirms it and approves it', async t => {
+  const calls = []
+  const { repo, events, db } = await setup(t, lookupProvider(calls, growLink([growPayment({ transactionToken: 'txn-secret' })])))
+  const s = await save(repo)
+  await ready(repo, s)
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 1 })
+  assert.deepEqual(calls[0].data, { paymentLinkProcessId: result.processId, paymentLinkProcessToken: result.processToken })
+  const payment = await one(db, 'SELECT * FROM payments')
+  assert.equal(payment.amount_agorot, 30000)
+  assert.match(payment.evidence, /daily payment link check/)
+  await events.runJobs()
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='approve'")).state, 'done')
+  assert.equal(calls.at(-1).data.transactionToken, 'txn-secret')
+  // The late notification for the same transaction is a duplicate.
+  await events.receive(notification({ transactionToken: 'txn-secret', paymentDate: '01/08/26' }), { authenticated: true })
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_events')).n, 1)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 1)
+  // A completed request is no longer swept.
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 0, confirmed: 0 })
+})
+
+test('the sweep confirms a report left for review before automatic checks were enabled', async t => {
+  const { repo, events, db } = await setup(t)
+  const s = await save(repo)
+  await ready(repo, s)
+  await events.receive(notification(), { authenticated: true })
+  await events.runJobs()
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='verify'")).state, 'needs_review')
+  const calls = []
+  const checking = createPaymentEvents(db, { ...options, postEvent: repo.postEvent, ...lookupProvider(calls, growLink([growPayment()])) })
+  assert.deepEqual(await checking.sweepOpenLinks(), { checked: 1, confirmed: 1 })
+  assert.equal((await one(db, 'SELECT state FROM payment_events')).state, 'confirmed')
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='verify'")).state, 'done')
+  assert.equal((await repo.getBilling(owner, '2026-08')).students[0].remainingAgorot, 0)
+})
+
+test('the sweep reports a partial payment for the teacher without posting it', async t => {
+  const calls = []
+  const { repo, events, db } = await setup(t, lookupProvider(calls, growLink([growPayment({ sum: '200' })])))
+  const s = await save(repo)
+  await ready(repo, s)
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 0 })
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
+  const student = (await repo.getBilling(owner, '2026-08')).students[0]
+  assert.equal(student.pending.length, 1)
+  assert.ok(student.hold)
+})
+
+test('the sweep checks the least recently checked links first and stops when Grow is unreachable', async t => {
+  const calls = []
+  let failing = false
+  const provider = lookupProvider(calls, body => ({ ...growLink([]), paymentLinkProcessId: body.data.paymentLinkProcessId }))
+  const lookup = provider.fetchImpl
+  provider.fetchImpl = async (url, request) => { if (failing) throw new Error('timeout'); return lookup(url, request) }
+  const { repo, events } = await setup(t, provider)
+  await ready(repo, await save(repo))
+  await ready(repo, await save(repo, '2026-08', 30000, 'Bob Jones'), { processId: 'process456', processToken: 'token456', link: 'https://pay.example/bob' })
+  assert.deepEqual(await events.sweepOpenLinks({ limit: 1 }), { checked: 1, confirmed: 0 })
+  assert.deepEqual(await events.sweepOpenLinks({ limit: 1 }), { checked: 1, confirmed: 0 })
+  assert.deepEqual(calls.map(call => call.data.paymentLinkProcessId).sort(), ['process123', 'process456'])
+  failing = true
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 0, confirmed: 0 })
+})
+
+test('the sweep never posts a transaction the teacher dismissed, however Grow formats it now', async t => {
+  const calls = []
+  const { repo, events, db } = await setup(t, lookupProvider(calls, growLink([growPayment({ transactionToken: 'txn-secret', paymentDate: '01/08/2026' })])))
+  const s = await save(repo)
+  await ready(repo, s)
+  await events.receive(notification(), { authenticated: true })
+  const report = await one(db, 'SELECT id FROM payment_events')
+  await repo.resolveEvent(owner, { eventId: report.id, month: '2026-08', evidence: 'Refunded in the Grow dashboard' })
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 0 })
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payment_events')).n, 1)
+})
+
+test('a late, differently formatted notification for a confirmed payment is settled without a hold', async t => {
+  const calls = []
+  const { repo, events, db } = await setup(t, lookupProvider(calls, growLink([growPayment({ transactionToken: 'txn-secret' })])))
+  const s = await save(repo)
+  await ready(repo, s)
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 1 })
+  await events.receive(notification({ transactionToken: 'txn-secret', paymentDate: '1/8/2026' }), { authenticated: true })
+  // Settled at intake, before any job runs.
+  assert.equal((await one(db, "SELECT COUNT(*) AS n FROM payment_events WHERE state='confirmed'")).n, 2)
+  assert.equal((await repo.getBilling(owner, '2026-08')).students[0].hold, null)
+  await events.runJobs()
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 1)
+  const student = (await repo.getBilling(owner, '2026-08')).students[0]
+  assert.equal(student.hold, null)
+  assert.equal(student.pending.length, 0)
+})
+
+test('a request that changes during the Grow lookup is not confirmed automatically', async t => {
+  let db
+  const calls = []
+  const provider = lookupProvider(calls, growLink([growPayment()]))
+  const lookup = provider.fetchImpl
+  provider.fetchImpl = async (url, request) => {
+    if (JSON.parse(request.body).action === 'lookup') await db.execute("UPDATE payment_requests SET state='needs_review',review_reason='Unexpected Grow link result.'")
+    return lookup(url, request)
+  }
+  const setupResult = await setup(t, provider)
+  db = setupResult.db
+  const { repo, events } = setupResult
+  await ready(repo, await save(repo))
+  await events.receive(notification(), { authenticated: true })
+  await events.runJobs()
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
+  const job = await one(db, "SELECT state,error FROM integration_jobs WHERE operation='verify'")
+  assert.equal(job.state, 'needs_review')
+  assert.match(job.error, /changed before automatic confirmation/)
+})
+
+test('one link whose lookup keeps failing does not stop the sweep checking the others', async t => {
+  const calls = []
+  const provider = lookupProvider(calls, body => ({ ...growLink([]), paymentLinkProcessId: body.data.paymentLinkProcessId }))
+  const lookup = provider.fetchImpl
+  provider.fetchImpl = async (url, request) => {
+    if (JSON.parse(request.body).data.paymentLinkProcessId === 'process123') return { ok: true, json: async () => { throw new SyntaxError('Accepted') } }
+    return lookup(url, request)
+  }
+  const { repo, events } = await setup(t, provider)
+  await ready(repo, await save(repo))
+  await ready(repo, await save(repo, '2026-08', 30000, 'Bob Jones'), { processId: 'process456', processToken: 'token456', link: 'https://pay.example/bob' })
+  assert.deepEqual(await events.sweepOpenLinks({ limit: 1 }), { checked: 0, confirmed: 0 })
+  assert.deepEqual(await events.sweepOpenLinks({ limit: 1 }), { checked: 1, confirmed: 0 })
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 0 })
+  assert.ok(calls.some(call => call.data.paymentLinkProcessId === 'process456'))
+})
+
+test('the sweep leaves transactions without an approval token or in another currency to the teacher', async t => {
+  for (const transaction of [growPayment({ transactionToken: undefined }), growPayment({ currency: 'USD' })]) {
+    const { repo, events, db } = await setup(t, lookupProvider([], growLink([transaction])))
+    await ready(repo, await save(repo))
+    assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 0 })
+    assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
+  }
+})
+
+test('confirming a report whose replay payload expired refreshes it from Grow so approval can run', async t => {
+  let clock = Date.now()
+  const calls = []
+  const { repo, events, db } = await setup(t, { ...lookupProvider(calls, growLink([growPayment({ transactionToken: 'grow-token' })])), now: () => clock })
+  await ready(repo, await save(repo))
+  await events.receive(notification(), { authenticated: true })
+  clock += 8 * 86_400_000
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 1 })
+  await events.runJobs()
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='approve'")).state, 'done')
+  assert.equal(calls.at(-1).data.transactionToken, 'grow-token')
+})
+
+test('a reformatted notification of a dismissed transaction is never confirmed automatically', async t => {
+  const calls = []
+  const { repo, events, db } = await setup(t, lookupProvider(calls, growLink([growPayment()])))
+  await ready(repo, await save(repo))
+  await events.receive(notification(), { authenticated: true })
+  const report = await one(db, 'SELECT id FROM payment_events')
+  await repo.resolveEvent(owner, { eventId: report.id, month: '2026-08', evidence: 'Refunded in the Grow dashboard' })
+  await events.receive(notification({ paymentDate: '1/8/2026' }), { authenticated: true })
+  await events.runJobs()
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
+  assert.match((await one(db, "SELECT error FROM integration_jobs WHERE operation='verify' AND state='needs_review'")).error, /dismissed this transaction/)
+})
+
+test('automatic confirmation approves with Grow\'s own transaction fields, even after the report\'s payload expired', async t => {
+  let clock = Date.now()
+  const calls = []
+  const { repo, events, db } = await setup(t, { ...lookupProvider(calls, growLink([growPayment({ transactionToken: 'grow-token' })])), now: () => clock })
+  await ready(repo, await save(repo))
+  // The notification carried no token, and its payload expires before the check runs.
+  await db.execute("UPDATE integration_jobs SET state='done'")
+  await events.receive(notification({ transactionToken: undefined }), { authenticated: true })
+  clock += 8 * 86_400_000
+  await db.execute("UPDATE integration_jobs SET state='pending',next_attempt=0 WHERE operation='verify'")
+  await events.runJobs()
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 1)
+  assert.equal((await one(db, "SELECT state FROM integration_jobs WHERE operation='approve'")).state, 'done')
+  assert.equal(calls.at(-1).action, 'approve')
+  assert.equal(calls.at(-1).data.transactionToken, 'grow-token')
+})
+
+test('an earlier report with the wrong amount does not hide the full payment Grow shows', async t => {
+  const { repo, events, db } = await setup(t, lookupProvider([], growLink([growPayment()])))
+  await ready(repo, await save(repo))
+  await events.receive(notification({ sum: '200' }), { authenticated: true })
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 1 })
+  assert.equal((await one(db, 'SELECT amount_agorot FROM payments')).amount_agorot, 30000)
+})
+
+test('partial payments listed first on a link do not crowd out the full payment', async t => {
+  const partials = Array.from({ length: 11 }, (_, i) => growPayment({ transactionId: `partial${i}`, sum: '10' }))
+  const { repo, events, db } = await setup(t, lookupProvider([], growLink([...partials, growPayment()])))
+  await ready(repo, await save(repo))
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 1 })
+  assert.equal((await one(db, 'SELECT amount_agorot FROM payments')).amount_agorot, 30000)
+})
+
+test('a dismissal made while the receipt was unmatched still stops automatic confirmation', async t => {
+  const { repo, events, db } = await setup(t, lookupProvider([], growLink([growPayment()])))
+  const s = await save(repo)
+  const r = await repo.claimRequest(owner, input(s))
+  await events.receive(notification(), { authenticated: true })
+  const receipt = await one(db, 'SELECT id,state FROM payment_events')
+  assert.equal(receipt.state, 'quarantined')
+  await repo.resolveEvent(owner, { eventId: receipt.id, month: '2026-08', evidence: 'Refunded in the Grow dashboard' })
+  await repo.completeRequest(r.id, result)
+  await events.receive(notification({ paymentDate: '1/8/2026' }), { authenticated: true })
+  await events.runJobs()
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 0 })
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 0)
+})
+
+test('failed attempts on a link do not hide its successful payment from the sweep', async t => {
+  const failed = Array.from({ length: 10 }, (_, i) => growPayment({ transactionId: `failed${i}`, statusCode: '3' }))
+  const { repo, events, db } = await setup(t, lookupProvider([], growLink([...failed, growPayment()])))
+  await ready(repo, await save(repo))
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 1 })
+  assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 1)
+})
+
+test('an anonymous receipt forwarded again after its payment was confirmed is settled without a hold', async t => {
+  const { repo, events, db } = await setup(t, lookupProvider([], growLink([growPayment({ paymentDate: '01/08/26' })])))
+  await ready(repo, await save(repo))
+  await events.receive(notification(), { authenticated: false })
+  await events.runJobs()
+  assert.deepEqual(await events.sweepOpenLinks(), { checked: 1, confirmed: 1 })
+  await events.receive(notification(), { authenticated: true })
+  assert.equal((await one(db, "SELECT COUNT(*) AS n FROM payment_events WHERE state!='confirmed'")).n, 0)
+  const student = (await repo.getBilling(owner, '2026-08')).students[0]
+  assert.equal(student.hold, null)
+  assert.equal(student.pending.length, 0)
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM payments')).n, 1)
 })
 
