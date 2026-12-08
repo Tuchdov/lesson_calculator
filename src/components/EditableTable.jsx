@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { validateIsraeliPhone, buildPaymentMessage, buildWhatsAppUrl } from '../lib/whatsapp.js'
+import { validateIsraeliPhone, buildPaymentMessage, buildWhatsAppUrl, paymentMessageTemplateFor } from '../lib/whatsapp.js'
 import { hasFullName, invoiceRecord, invoiceRecordNames, isValidAmount, usableBillingLink } from '../lib/payments.js'
 import { BillingActions } from './BillingActions.jsx'
 import { usableAlternativeLink } from '../lib/alternativeLinks.js'
@@ -156,6 +156,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   // The payer (a child's parent) is who the payment page, invoice and WhatsApp
   // greeting address; the product line names the student.
   const effectiveName = payerName(details, row)
+  const messageTemplate = paymentMessageTemplateFor(details, defaultMessage)
   const nameOk = hasFullName(effectiveName)
   const needsDetails = !phone || !nameOk
   // What the ledger would send Grow for this row now (CalculatorPage rowLink).
@@ -493,8 +494,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
   // when there is one, else this month's charge.
   const handleSendAlternativeLink = () => {
     if (alternativeLinkBusy || alternativeLinkBlocked || !alternativeLinkReady) return
-    const template = details.message || defaultMessage || undefined
-    const msg = buildPaymentMessage(effectiveName, alternativeLinkAgorot / 100, month, template, lessonCount, alternativeLinkReady.link)
+    const msg = buildPaymentMessage(effectiveName, alternativeLinkAgorot / 100, month, messageTemplate, lessonCount, alternativeLinkReady.link)
     window.open(buildWhatsAppUrl(phone, msg), '_blank', 'noopener')
   }
 
@@ -517,8 +517,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
     if (busy || needsReview || nameConflict || sendBlocked || !collectionReady) return
     if (linkUsable) {
       // The whole balance due, earlier months included, is what the link charges.
-      const template = details.message || defaultMessage || undefined
-      const msg = buildPaymentMessage(effectiveName, student.remainingAgorot / 100, month, template, lessonCount, request.link)
+      const msg = buildPaymentMessage(effectiveName, student.remainingAgorot / 100, month, messageTemplate, lessonCount, request.link)
       window.open(buildWhatsAppUrl(phone, msg), '_blank', 'noopener')
       return
     }
@@ -714,7 +713,7 @@ function StudentRow({ row, config, customPrices, onCustomPriceChange, details, o
         <td className={styles.center}>
           <span className={styles.owed}>{student ? `₪${formatMoney(student.remainingAgorot)}` : billing?.error ? 'Status unavailable' : COPY.billing.notBilled}</span>
           {student && !saved && <p>Charge differs from saved invoice. Save or adjust it first.</p>}
-          {student && <BillingActions student={student} billing={billing} previewCharge={chargeAgorot} contact={{ phone, payer: effectiveName }} />}
+          {student && <BillingActions student={student} billing={billing} previewCharge={chargeAgorot} contact={{ phone, payer: effectiveName, template: messageTemplate }} />}
         </td>
         <td className={styles.waCell}>
           <button className={styles.alternativeLinkBtn} onClick={() => { setAlternativeLinkDraft(''); setAlternativeLinkError(''); setExpandedRow(alternativeLinkOpen ? null : `alternative:${row.student}`) }} disabled={alternativeLinkBlocked || alternativeLinkBusy} title={alternativeLinkReady ? `קישור חלופי שמור מ־${alternativeLinkDate}` : 'הזן קישור Grow חלופי לשליחה ב־WhatsApp'}>{alternativeLinkReady ? 'קישור חלופי ✓' : 'קישור חלופי'}</button>

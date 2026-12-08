@@ -30,6 +30,16 @@ export function validateIsraeliPhone(phone) {
 
 export const DEFAULT_MESSAGE_TEMPLATE =
   `היי {first_name} :)\nהנה סיכום השיעורים שלך לחודש {month}:\n מספר שיעורים: {lessons}\n סה״כ לתשלום: ₪{amount}\n לתשלום: [קישור לתשלום]\nתודה ונתראה! `
+
+/**
+ * @param {object} details The student's saved details.
+ * @param {string} [defaultTemplate] The message saved in Settings.
+ * @returns {string} The student override, Settings default or built-in message.
+ */
+export function paymentMessageTemplateFor(details, defaultTemplate) {
+  return details.message || defaultTemplate || DEFAULT_MESSAGE_TEMPLATE
+}
+
 /**
  * Substitutes {payer} and {student} (both are who pays: a parent, else the
  * student, so templates written when {student} held the payer keep working),
@@ -85,7 +95,7 @@ export function monthNameFromKey(monthStr) {
  * `payerName` is who the message greets (a child's parent, else the student).
  * The WhatsApp payment message. `lessons`
  * @param {string} payerName Who the message greets.
- * @param {number} amount Amount due.
+ * @param {number|string} amount Amount due in shekels.
  * @param {string} monthStr Month key.
  * @param {string} [template] Message template; the default by default.
  * @param {number} [lessons] Lesson count.

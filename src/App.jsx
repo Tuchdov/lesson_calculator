@@ -392,6 +392,7 @@ export default function App() {
           <PaymentsPage
             key={userEmail}
             billing={payments}
+            defaultMessage={settings.default_message}
             defaultInvoiceDescription={settings.default_invoice_description}
             month={paymentsMonth}
             onMonthChange={setPaymentsMonth}

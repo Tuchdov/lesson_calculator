@@ -224,3 +224,28 @@ it('keeps historical review open before the first invoice and after a failed ref
   expect(screen.getByText('Manage payments').closest('details').open).toBe(true)
   expect(screen.getByRole('button', { name: /Record paid \/ closed status/ }).disabled).toBe(true)
 })
+
+it.each([
+  ['', 'Default for Rina Paz, ינואר: ₪100.50 https://pay.example/old'],
+  ['Custom for {first_name}, {month}: ₪{amount}\n[קישור לתשלום]', 'Custom for Rina, ינואר: ₪100.50\nhttps://pay.example/old'],
+])('uses the saved payment template when resending a historical link (%j)', (message, expected) => {
+  const open = vi.spyOn(window, 'open').mockReturnValue(null)
+  const legacy = {
+    ...base, id: 'legacy', name: 'Historical Student', aliases: ['Former Name'], remainingAgorot: 50000,
+    legacy: [{ id: 'l1', month: '2026-01', amountAgorot: 10050, url: 'https://pay.example/old' }],
+  }
+  const b = billing({ students: [legacy] })
+  renderPage({
+    billing: b,
+    customerDetails: { 'Former Name': { phone: '0501234567', full_name: 'Rina Paz', message } },
+    defaultMessage: 'Default for {payer}, {month}: ₪{amount} {link}',
+  })
+  fireEvent.click(screen.getByRole('button', { name: /notice needs attention/ }))
+  const notice = screen.getByText(/old payment link from January 2026/).closest('li')
+  fireEvent.click(within(notice).getByRole('button', { name: 'Review' }))
+  fireEvent.click(screen.getByRole('button', { name: /Send in WhatsApp/ }))
+  const url = new URL(open.mock.calls[0][0])
+  expect(url.pathname).toBe('/972501234567')
+  expect(url.searchParams.get('text')).toBe(expected)
+  expect(b.action).not.toHaveBeenCalled()
+})
