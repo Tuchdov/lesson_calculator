@@ -67,7 +67,7 @@ describe('Payments page', () => {
     expect(MARK_PAID_EVIDENCE.length).toBeGreaterThanOrEqual(5)
     expect(screen.getByRole('status').textContent).toContain('Recorded ₪200 cash from דנה לוי')
     fireEvent.click(screen.getByRole('button', { name: 'Correct…' }))
-    expect(screen.getByText('Manage payments').closest('details').open).toBe(true)
+    expect(screen.getByText('ניהול תשלומים').closest('details').open).toBe(true)
   })
 
   // Value: protects=a balance that changed elsewhere is never recorded against blindly; fails_when=a 409 is shown raw or the panel closes and loses the amount; why_new=Mark paid; seam=billing.action rejection
@@ -130,7 +130,7 @@ describe('Payments page', () => {
     const row = rowOf('Noa Mizrahi')
     expect(within(row).queryByRole('button', { name: 'Mark paid' })).toBeNull()
     fireEvent.click(within(row).getByRole('button', { name: 'Review' }))
-    expect(screen.getByText('Confirm after checking Grow')).toBeTruthy()
+    expect(screen.getByText('אישור אחרי בדיקה ב-Grow')).toBeTruthy()
   })
 
   // Value: protects=nothing is recorded or sent while billing is paused, and the reason is visible, not only a tooltip; fails_when=actions stay enabled in recovery mode; why_new=Payments page; seam=billing.data.recovery
@@ -174,7 +174,7 @@ describe('Payments page', () => {
     await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Record that you checked it' })))
     expect(b.action).toHaveBeenCalledWith('resolveApproval', { jobId: 'job1', evidence: 'Checked run 42' })
     fireEvent.click(within(screen.getByText(/old payment link from January 2026/).closest('li')).getByRole('button', { name: 'Review' }))
-    expect(screen.getByText('Record paid / closed status checked in Grow')).toBeTruthy()
+    expect(screen.getByText('נבדק ב-Grow: שולם / נסגר')).toBeTruthy()
   })
 
   // Value: protects=the month picker moves across years and sorting announces itself; fails_when=December→January breaks or aria-sort is missing; why_new=Payments page; seam=onMonthChange
@@ -221,8 +221,8 @@ it('keeps historical review open before the first invoice and after a failed ref
   const notice = screen.getByText(/old payment link from January 2026/).closest('li')
   fireEvent.click(within(notice).getByRole('button', { name: 'Review' }))
   rerender(createElement(PaymentsPage, { ...props, billing: billing({}, { data: null, error: 'Offline' }) }))
-  expect(screen.getByText('Manage payments').closest('details').open).toBe(true)
-  expect(screen.getByRole('button', { name: /Record paid \/ closed status/ }).disabled).toBe(true)
+  expect(screen.getByText('ניהול תשלומים').closest('details').open).toBe(true)
+  expect(screen.getByRole('button', { name: /נבדק ב-Grow: שולם/ }).disabled).toBe(true)
 })
 
 it.each([
@@ -243,11 +243,11 @@ it.each([
   fireEvent.click(screen.getByRole('button', { name: /notice needs attention/ }))
   const notice = screen.getByText(/old payment link from January 2026/).closest('li')
   fireEvent.click(within(notice).getByRole('button', { name: 'Review' }))
-  const send = screen.getByRole('button', { name: /Send in WhatsApp/ })
+  const send = screen.getByRole('button', { name: /שליחה בוואטסאפ/ })
   if (lessonCount !== null) {
     expect(send.disabled).toBe(true)
-    expect(screen.getByLabelText('Lessons in 2026-01').value).toBe('')
-    fireEvent.change(screen.getByLabelText('Lessons in 2026-01'), { target: { value: lessonCount } })
+    expect(screen.getByLabelText('שיעורים ב-2026-01').value).toBe('')
+    fireEvent.change(screen.getByLabelText('שיעורים ב-2026-01'), { target: { value: lessonCount } })
   }
   expect(send.disabled).toBe(false)
   fireEvent.click(send)
